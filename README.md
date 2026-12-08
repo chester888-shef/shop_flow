@@ -1,0 +1,261 @@
+# ShopFlow
+
+ShopFlow обробляє замовлення через Saga. Orders координує Catalog і Payments, а Notifications фіксує надсилання листа після підтвердження. Стек: Python 3.12, FastAPI, SQLAlchemy (async), Alembic, PostgreSQL, RabbitMQ, Redis, OpenTelemetry, Jaeger, Prometheus.
+
+```mermaid
+flowchart LR
+    User[Клієнт] --> Gateway
+    Gateway --> Identity
+    Gateway --> Orders
+    Gateway --> Catalog
+    Gateway --> Payments
+    Gateway --> Redis
+    Orders <--> RabbitMQ
+    Catalog <--> RabbitMQ
+    Payments <--> RabbitMQ
+    RabbitMQ --> Notifications
+```
+
+## Запуск
+
+Потрібен Docker із Compose v2. З кореня репозиторію:
+
+```sh
+cp .env.example .env
+docker compose up --build -d --wait
+docker compose exec catalog python -m app.seed
+```
+
+Перший рядок необовʼязковий: без `.env` діють ті самі типові значення. Міграції застосовуються під час запуску. Остання команда додає демо-товари 1 і 2 та два склади.
+
+| Інтерфейс | Адреса | Доступ |
+|---|---|---|
+| Gateway OpenAPI | <http://localhost:8000/docs> | |
+| RabbitMQ | <http://localhost:15672> | `shopflow` / `shopflow_local` |
+| Jaeger | <http://localhost:16686> | |
+| Prometheus | <http://localhost:9090> | |
+
+Стан контейнерів і журнали:
+
+```sh
+docker compose ps --all
+docker compose logs -f orders-worker payments-worker
+```
+
+Зупинити зі збереженням даних:
+
+```sh
+docker compose down
+```
+
+Зупинити і стерти дані:
+
+```sh
+docker compose down --volumes
+```
+
+## Перше замовлення
+
+```sh
+BASE=http://localhost:8000
+USER_JSON='{"username":"demo","password":"demo-password"}'
+
+curl -s -X POST $BASE/auth/register -H 'Content-Type: application/json' -d "$USER_JSON"
+
+TOKEN=$(curl -s -X POST $BASE/auth/login -H 'Content-Type: application/json' -d "$USER_JSON" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+
+curl -s -X POST $BASE/orders \
+  -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: demo-1" -H 'Content-Type: application/json' \
+  -d '{"items":[{"product_id":1,"quantity":2}],"latitude":50.45,"longitude":30.52}'
+```
+
+Підстав `order_id` із відповіді:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" $BASE/orders/1
+curl -s -H "Authorization: Bearer $TOKEN" $BASE/me/orders/1
+curl -s $BASE/health/details
+```
+
+По черзі це статус з історією saga, зведені дані (замовлення, платіж, товари) та стан circuit breakers.
+
+`POST /auth/refresh` замінює refresh-токен. Якщо частина сервісів недоступна, `GET /me/orders/{id}` перелічує їх в `unavailable` і повертає `partial: true`.
+
+## Saga замовлення
+
+Усі стрілки між сервісами йдуть через Outbox, RabbitMQ та Inbox.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Клієнт
+    participant G as Gateway
+    participant O as Orders
+    participant S as Catalog
+    participant P as Payments
+    participant N as Notifications
+
+    C->>G: POST /orders + Idempotency-Key
+    G->>O: POST /orders
+    O-->>C: 202, замовлення PENDING
+    O->>S: reserve_stock
+
+    alt залишку не вистачає
+        S-->>O: stock.rejected
+        Note over O: CANCELLED (insufficient_stock)
+    else резерв створено на 15 хв
+        S-->>O: stock.reserved
+        O->>P: authorize (дедлайн 30 с)
+        alt authorize відхилено або 500
+            P-->>O: authorization_rejected / failed
+            O->>S: release_reservation
+            S-->>O: stock.released
+            Note over O: CANCELLED з причиною
+        else немає відповіді 30 с
+            O->>S: release_reservation
+            S-->>O: stock.released
+            Note over O: PENDING, чекає результат authorize
+            alt пізній успіх
+                P-->>O: payment.authorized
+                O->>P: void
+                P-->>O: payment.voided
+            else пізня відмова
+                P-->>O: authorization_rejected / failed
+            end
+            Note over O: CANCELLED (authorization_timeout)
+        else авторизовано
+            P-->>O: payment.authorized
+            O->>S: confirm_reservation
+            alt резерв прострочений
+                S-->>O: confirmation_rejected
+                O->>P: void
+                P-->>O: payment.voided
+                O->>S: release_reservation
+                S-->>O: stock.released
+                Note over O: CANCELLED (reservation_unavailable)
+            else товар списано
+                S-->>O: stock.confirmed
+                O->>P: capture (дедлайн 30 с)
+                alt capture успішний
+                    P-->>O: payment.captured
+                    Note over O: CONFIRMED
+                    O->>N: order.confirmed.v1
+                    N->>N: лист (лог + БД), один раз
+                else capture відхилено або таймаут 30 с
+                    par повернення товару
+                        O->>S: restore_reservation
+                        S-->>O: stock.restored
+                    and повернення грошей
+                        O->>P: compensate_capture
+                        alt capture встиг пройти
+                            P-->>O: payment.refunded
+                        else capture не відбувся
+                            P-->>O: payment.voided
+                        end
+                    end
+                    Note over O: CANCELLED після обох компенсацій
+                    opt пізня відповідь capture
+                        P-->>O: payment.captured
+                        Note over O: ігнорується, refund уже замовлено
+                    end
+                end
+            end
+        end
+    end
+```
+
+Резерв без підтвердження Catalog worker знімає сам через 15 хв. Обґрунтування рішень є в [DECISIONS.md](DECISIONS.md), участь AI — в [AI_LOG.md](AI_LOG.md).
+
+Ротація ключа підпису публікує поточний і попередні чинні відкриті ключі в JWKS:
+
+```sh
+docker compose exec identity python -m app.tokens rotate
+```
+
+## Тести
+
+Потрібні Docker і Python 3.12 або новіший. Усі команди виконуються з кореня репозиторію.
+
+Один раз створи віртуальне середовище:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-test.txt
+```
+
+Unit, contracts та integration (testcontainers):
+
+```sh
+bash tests/run.sh
+```
+
+Тільки швидкі тести без Docker:
+
+```sh
+bash tests/run.sh -m "not integration"
+```
+
+Тести одного сервісу:
+
+```sh
+python -m pytest services/orders/tests -v
+```
+
+Сценарії збоїв (кілька хвилин) та один окремий сценарій:
+
+```sh
+python -m pytest tests/e2e -v
+python -m pytest tests/e2e -v -k broker_restart
+```
+
+Ширші перевірки JWT, Gateway, DLQ, trace та метрик:
+
+```sh
+bash tests/smoke.sh
+```
+
+`tests/e2e` і `tests/smoke.sh` запускають власний тимчасовий Compose-проєкт без твого `.env` і видаляють його томи після завершення. Для повного стеку під навантаженням виділи Docker щонайменше 4 ГБ памʼяті.
+
+| Де | Що перевіряється |
+|---|---|
+| `services/*/tests/test_unit.py` | Доменна логіка кожного сервісу |
+| `services/*/tests/test_integration.py` | Справжні PostgreSQL і RabbitMQ: 200/50, гонка expiry, refresh reuse, Idempotency-Key, refund, дублі |
+| `tests/contracts/` | Сумісність подій зі збереженими JSON Schema |
+| `tests/e2e/` | Happy path, 500 authorize, `kill` Orders, рестарт брокера, дубль callback, 200/50, пізній успіх |
+
+Новий тип повідомлення додай у `shopflow_common/contracts.py` і збережи схему командою `python tests/contracts/update_schemas.py`. Наявні схеми не перезаписуються: несумісна зміна вимагає нової версії `.vN`.
+
+Команди для перевірки Outbox, DLQ та застряглої Saga зібрані в [runbook](docs/runbook.md).
+
+## Трасування
+
+Gateway повертає `X-Trace-Id` у відповіді на `POST /orders`. Знайди цей ідентифікатор у Jaeger на <http://localhost:16686>. Orders переносить контекст у Outbox. Relay передає його в заголовках RabbitMQ, а споживачі зберігають його в Inbox. Пошук за `trace_id` у JSON-логах зв’язує записи з тією самою трасою.
+
+- [Jaeger · успішне замовлення до Notifications](docs/traces/confirmed.png)
+- [Jaeger · скасування після відмови авторизації](docs/traces/cancelled.png)
+
+Усі шість API мають `/health/live` та `/health/ready`. Readiness у Orders, Catalog, Payments і Notifications перевіряє власну БД та RabbitMQ, в Identity — БД, у Gateway — Redis. Prometheus збирає `/metrics` чотирьох сервісів, які обробляють повідомлення. Приклади запитів є в [runbook](docs/runbook.md).
+
+## HTTP-команди Payments
+
+Внутрішній сервіс приймає `POST /payments/authorize`, `/payments/capture`, `/payments/void` та `/payments/refund` із сервісним токеном Orders зі scope `payments:write` та заголовком `Idempotency-Key`. Тіло містить `order_id`, `operation_id` (UUID) та `amount_minor`. Для другого й наступних часткових refund передай також `sequence` (4, 5, …). Перша команда refund має номер 3.
+
+Відповідь `202` із `order_id` та `operation_id` означає, що команда збережена в Payments Inbox. Воркер застосовує фінансову операцію та створює подію результату. Повтор ключа тим самим клієнтом повертає збережену відповідь. Зміна команди під тим самим ключем повертає `422`. Поточний результат можна прочитати через `GET /payments/{order_id}` із правом `payments:read`.
+
+Для сценарію пізнього capture задай `PAYMENTS_CAPTURE_TIMEOUT_PERCENT` від 0 до 100 і пересоздай `payments-worker` через `docker compose up -d payments-worker`. За замовчуванням значення 0. Для вибраних успішних списань Payments зберігає подію в Outbox з часом публікації через 40 секунд. Це перевищує 30-секундний дедлайн Orders. Інші готові повідомлення relay може доставити раніше. Час публікації зберігається в БД разом із фінансовим результатом.
+
+Для перевірки дублів задай `PAYMENTS_DUPLICATE_CALLBACK_PERCENT` від 0 до 100 і застосуй налаштування командою `docker compose up -d payments-relay`. За замовчуванням дублювання вимкнене. За значення 100 кожна платіжна відповідь для Orders надходить двічі. Копія має власний `message_id`, а її `operation_id`, тип і вміст збігаються з оригіналом. Relay відмічає Outbox-запис опублікованим після підтвердження обох публікацій від RabbitMQ.
+
+`PAYMENTS_AUTHORIZE_TIMEOUT_PERCENT` так само затримує на 40 секунд відповідь authorize. Orders звільняє резерв, а після пізнього успіху робить void. Застосуй через `docker compose up -d payments-worker`.
+
+Для помилки під час авторизації задай `PAYMENTS_AUTHORIZE_500_PERCENT` від 0 до 100 (типово 0) і застосуй налаштування командою `docker compose up -d payments payments-consumer`. У цьому сценарії мок гарантовано відмовляє **до** блокування коштів. Під час першого прийняття команди Payments зберігає це рішення в Inbox. HTTP-клієнт отримує `500` з причиною `authorization_provider_error`. Повтор ключа повертає збережену помилку. Воркер записує FAILED і `payment.authorization_failed.v1` в одній транзакції. Для команд, прийнятих через RabbitMQ, результат доступний через ту саму подію. Orders звільняє резерв і записує причину скасування в історію Saga.
+
+Затримку відповідей Payments можна налаштувати так:
+
+```sh
+PAYMENTS_LATENCY_P50_MS=250 PAYMENTS_LATENCY_P99_MS=800 docker compose up -d payments-worker
+```
+
+Значення задають у мілісекундах, `0 ≤ p50 ≤ p99`. Обидва за замовчуванням дорівнюють нулю. Для цього моку половина результатів має затримку p50, від 50-го до 99-го перцентиля вона лінійно зростає до p99, а останній відсоток має затримку p99. Воркер зберігає обраний час публікації у `outbox.publish_after` разом із результатом. Для сценарію таймауту capture діє мінімальна затримка у 40 секунд. Час у чергах, опитування relay та доставка додаються до змодельованої затримки. HTTP-квитанція 202 повертається після прийняття команди.
