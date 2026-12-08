@@ -1,0 +1,26 @@
+{
+  "properties": {
+    "operation_id": {
+      "format": "uuid",
+      "title": "Operation Id",
+      "type": "string"
+    },
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    },
+    "reason": {
+      "const": "reservation_unavailable",
+      "title": "Reason",
+      "type": "string"
+    }
+  },
+  "required": [
+    "order_id",
+    "operation_id",
+    "reason"
+  ],
+  "title": "StockReleaseRejectedPayload",
+  "type": "object"
+}

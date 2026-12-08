@@ -1,0 +1,32 @@
+{
+  "properties": {
+    "amount_minor": {
+      "exclusiveMinimum": 0,
+      "title": "Amount Minor",
+      "type": "integer"
+    },
+    "capture_operation_id": {
+      "format": "uuid",
+      "title": "Capture Operation Id",
+      "type": "string"
+    },
+    "operation_id": {
+      "format": "uuid",
+      "title": "Operation Id",
+      "type": "string"
+    },
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "order_id",
+    "operation_id",
+    "capture_operation_id",
+    "amount_minor"
+  ],
+  "title": "CompensateCapturePayload",
+  "type": "object"
+}

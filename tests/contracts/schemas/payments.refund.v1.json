@@ -1,0 +1,26 @@
+{
+  "properties": {
+    "amount_minor": {
+      "exclusiveMinimum": 0,
+      "title": "Amount Minor",
+      "type": "integer"
+    },
+    "operation_id": {
+      "format": "uuid",
+      "title": "Operation Id",
+      "type": "string"
+    },
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "order_id",
+    "operation_id",
+    "amount_minor"
+  ],
+  "title": "RefundPaymentPayload",
+  "type": "object"
+}

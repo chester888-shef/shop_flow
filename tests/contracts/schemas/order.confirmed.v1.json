@@ -1,0 +1,26 @@
+{
+  "properties": {
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    },
+    "total_minor": {
+      "exclusiveMinimum": 0,
+      "title": "Total Minor",
+      "type": "integer"
+    },
+    "user_id": {
+      "exclusiveMinimum": 0,
+      "title": "User Id",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "order_id",
+    "user_id",
+    "total_minor"
+  ],
+  "title": "OrderConfirmedPayload",
+  "type": "object"
+}

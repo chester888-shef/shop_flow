@@ -1,0 +1,35 @@
+{
+  "properties": {
+    "amount_minor": {
+      "exclusiveMinimum": 0,
+      "title": "Amount Minor",
+      "type": "integer"
+    },
+    "operation_id": {
+      "format": "uuid",
+      "title": "Operation Id",
+      "type": "string"
+    },
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    },
+    "reason": {
+      "enum": [
+        "capture_declined",
+        "capture_cancelled"
+      ],
+      "title": "Reason",
+      "type": "string"
+    }
+  },
+  "required": [
+    "order_id",
+    "operation_id",
+    "amount_minor",
+    "reason"
+  ],
+  "title": "PaymentCaptureRejectedPayload",
+  "type": "object"
+}

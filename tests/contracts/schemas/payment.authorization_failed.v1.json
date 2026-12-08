@@ -1,0 +1,32 @@
+{
+  "properties": {
+    "amount_minor": {
+      "exclusiveMinimum": 0,
+      "title": "Amount Minor",
+      "type": "integer"
+    },
+    "operation_id": {
+      "format": "uuid",
+      "title": "Operation Id",
+      "type": "string"
+    },
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    },
+    "reason": {
+      "const": "authorization_provider_error",
+      "default": "authorization_provider_error",
+      "title": "Reason",
+      "type": "string"
+    }
+  },
+  "required": [
+    "order_id",
+    "operation_id",
+    "amount_minor"
+  ],
+  "title": "PaymentAuthorizationFailedPayload",
+  "type": "object"
+}

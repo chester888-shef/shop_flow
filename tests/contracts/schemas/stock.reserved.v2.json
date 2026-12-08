@@ -1,0 +1,63 @@
+{
+  "$defs": {
+    "StockAllocation": {
+      "properties": {
+        "product_id": {
+          "exclusiveMinimum": 0,
+          "title": "Product Id",
+          "type": "integer"
+        },
+        "quantity": {
+          "exclusiveMinimum": 0,
+          "title": "Quantity",
+          "type": "integer"
+        },
+        "unit_price_minor": {
+          "exclusiveMinimum": 0,
+          "title": "Unit Price Minor",
+          "type": "integer"
+        },
+        "warehouse_id": {
+          "exclusiveMinimum": 0,
+          "title": "Warehouse Id",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "product_id",
+        "warehouse_id",
+        "quantity",
+        "unit_price_minor"
+      ],
+      "title": "StockAllocation",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "allocations": {
+      "items": {
+        "$ref": "#/$defs/StockAllocation"
+      },
+      "minItems": 1,
+      "title": "Allocations",
+      "type": "array"
+    },
+    "operation_id": {
+      "format": "uuid",
+      "title": "Operation Id",
+      "type": "string"
+    },
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "order_id",
+    "operation_id",
+    "allocations"
+  ],
+  "title": "StockReservedPayload",
+  "type": "object"
+}

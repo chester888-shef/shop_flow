@@ -1,0 +1,20 @@
+{
+  "properties": {
+    "operation_id": {
+      "format": "uuid",
+      "title": "Operation Id",
+      "type": "string"
+    },
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "order_id",
+    "operation_id"
+  ],
+  "title": "StockConfirmedPayload",
+  "type": "object"
+}

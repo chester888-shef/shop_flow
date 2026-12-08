@@ -1,0 +1,10 @@
+-r services/catalog/requirements.txt
+-r services/gateway/requirements.txt
+-r services/identity/requirements.txt
+-r services/notifications/requirements.txt
+-r services/orders/requirements.txt
+-r services/payments/requirements.txt
+./packages/shopflow_common[auth]
+pytest>=8,<10
+pytest-asyncio>=1,<2
+testcontainers[postgres,rabbitmq]>=4.10,<5

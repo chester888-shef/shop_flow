@@ -1,0 +1,61 @@
+{
+  "$defs": {
+    "RequestedItem": {
+      "properties": {
+        "product_id": {
+          "exclusiveMinimum": 0,
+          "maximum": 2147483647,
+          "title": "Product Id",
+          "type": "integer"
+        },
+        "quantity": {
+          "exclusiveMinimum": 0,
+          "maximum": 2147483647,
+          "title": "Quantity",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "product_id",
+        "quantity"
+      ],
+      "title": "RequestedItem",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "items": {
+      "items": {
+        "$ref": "#/$defs/RequestedItem"
+      },
+      "minItems": 1,
+      "title": "Items",
+      "type": "array"
+    },
+    "latitude": {
+      "maximum": 90,
+      "minimum": -90,
+      "title": "Latitude",
+      "type": "number"
+    },
+    "longitude": {
+      "maximum": 180,
+      "minimum": -180,
+      "title": "Longitude",
+      "type": "number"
+    },
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "order_id",
+    "items",
+    "latitude",
+    "longitude"
+  ],
+  "title": "ReserveStockPayload",
+  "type": "object"
+}
