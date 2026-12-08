@@ -28,12 +28,24 @@ class JWKSUnavailable(Exception):
 
 
 class JWTVerifier:
-    def __init__(self, jwks_url: str, *, cache_seconds: int = 60) -> None:
+    """Verify access tokens against a cached JWKS.
+
+    A cached key stays usable while Identity is unreachable: the token's own `exp`
+    still bounds its lifetime, so an Identity outage does not reject valid tokens.
+    """
+
+    def __init__(
+        self, jwks_url: str, *, cache_seconds: float = 60, retry_seconds: float = 5,
+        unknown_kid_seconds: float = 1,
+    ) -> None:
         self.jwks_url = jwks_url
         self.cache_seconds = cache_seconds
+        self.retry_seconds = retry_seconds
+        self.unknown_kid_seconds = unknown_kid_seconds
         self.keys: dict[str, jwt.PyJWK] = {}
         self.expires_at = 0.0
-        self.retry_unknown_after = 0.0
+        self.next_refresh_at = 0.0
+        self.last_refresh_failed = False
         self.lock = asyncio.Lock()
 
     async def verify(self, token: str) -> Principal:
@@ -54,16 +66,30 @@ class JWTVerifier:
         return Principal(claims["sub"], token_use, frozenset(scope.split()))
 
     async def _find_key(self, kid: str) -> jwt.PyJWK:
+        key = self.keys.get(kid)
+        if key is not None and monotonic() < self.expires_at:
+            return key  # Fast path: no lock, no network.
+
         async with self.lock:
             now = monotonic()
-            if now >= self.expires_at or (kid not in self.keys and now >= self.retry_unknown_after):
-                await self._refresh()
-                if kid not in self.keys:
-                    self.retry_unknown_after = monotonic() + 1
+            stale = now >= self.expires_at
+            if (stale or kid not in self.keys) and now >= self.next_refresh_at:
+                try:
+                    await self._refresh()
+                except JWKSUnavailable:
+                    # Back off instead of making every request wait for a dead Identity.
+                    self.last_refresh_failed = True
+                    self.next_refresh_at = monotonic() + self.retry_seconds
+                else:
+                    self.last_refresh_failed = False
+                    # An unknown kid may be forged: do not refetch JWKS for each such token.
+                    self.next_refresh_at = monotonic() + (0 if kid in self.keys else self.unknown_kid_seconds)
             key = self.keys.get(kid)
-            if key is None:
-                raise jwt.InvalidTokenError("Unknown signing key")
-            return key
+            if key is not None:
+                return key
+            if self.last_refresh_failed:
+                raise JWKSUnavailable
+            raise jwt.InvalidTokenError("Unknown signing key")
 
     async def _refresh(self) -> None:
         try:

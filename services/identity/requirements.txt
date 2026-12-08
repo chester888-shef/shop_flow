@@ -1,10 +1,10 @@
-alembic
-asyncpg
-fastapi
+alembic>=1.13,<2
+asyncpg>=0.29,<1
+fastapi>=0.115,<1
 httpx>=0.28,<1
 pwdlib[argon2]>=0.2,<1
 pydantic>=2,<3
 PyJWT[crypto]>=2.10,<3
-python-multipart
+python-multipart>=0.0.9,<1
 sqlalchemy[asyncio]>=2,<3
-uvicorn
+uvicorn>=0.30,<1

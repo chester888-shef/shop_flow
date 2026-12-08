@@ -8,7 +8,12 @@ from uuid import uuid4
 
 from opentelemetry.trace import SpanKind
 from shopflow_common.commands import AuthorizePaymentPayload
-from shopflow_common.order_events import ORDER_CONFIRMED, OrderConfirmedPayload
+from shopflow_common.order_events import (
+    ORDER_CANCELLED,
+    ORDER_CONFIRMED,
+    OrderCancelledPayload,
+    OrderConfirmedPayload,
+)
 from shopflow_common.payment_events import (
     PAYMENT_AUTHORIZE,
     PAYMENT_AUTHORIZATION_FAILED,
@@ -59,8 +64,8 @@ from shopflow_common.stock_events import (
     StockRestoredPayload,
 )
 from shopflow_common.telemetry import configure_tracing, message_span
+from shopflow_common.worker import run_processors
 from sqlalchemy import String, cast, func, select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, aliased
 
@@ -144,6 +149,8 @@ async def _load_expired_payment_step(
             InboxMessage.message_type.in_(result_types),
             InboxMessage.sequence == sequence,
             InboxMessage.processed_at.is_(None),
+            # A dead-lettered response must not postpone the compensation forever.
+            InboxMessage.dead_lettered_at.is_(None),
             InboxMessage.received_at <= deadline,
             InboxMessage.payload["operation_id"].as_string()
             == cast(OrderSaga.expected_operation_id, String),
@@ -362,8 +369,7 @@ async def apply_stock_confirmation(
         )
         command_type = PAYMENT_CAPTURE
         saga.step = "AWAITING_CAPTURE"
-        transaction_started_at = (await session.execute(select(func.now()))).scalar_one()
-        saga.capture_deadline_at = transaction_started_at + PAYMENT_TIMEOUT
+        saga.capture_deadline_at = await _payment_deadline(session)
     saga.expected_operation_id = command.operation_id
     saga.history = [*saga.history, {**entry, "step": saga.step}]
     session.add(
@@ -395,9 +401,8 @@ async def apply_payment_void(
         raise ValueError("Voided amount must match the order total")
 
     if late_authorization_void:
+        # The order may already be CANCELLED: this only releases the late hold on the money.
         saga.late_authorization_void_id = None
-        if saga.step == "AWAITING_AUTHORIZATION_COMPENSATION":
-            _complete_cancellation_if_ready(order, saga)
     else:
         _queue_stock_release(session, saga, sequence=3)
 
@@ -438,7 +443,7 @@ async def apply_stock_release(
         entry["reason"] = result.reason
     else:
         order = await session.get_one(Order, saga.order_id)
-        _complete_cancellation_if_ready(order, saga)
+        _complete_cancellation_if_ready(session, order, saga)
 
     saga.history = [*saga.history, {**entry, "step": saga.step}]
 
@@ -468,7 +473,7 @@ async def apply_stock_restore(
         entry["reason"] = result.reason
     else:
         order = await session.get_one(Order, saga.order_id)
-        _complete_cancellation_if_ready(order, saga)
+        _complete_cancellation_if_ready(session, order, saga)
     saga.history = [*saga.history, {**entry, "step": saga.step}]
 
 
@@ -498,17 +503,12 @@ async def apply_capture_compensation(
         "operation_id": operation_id,
         "at": datetime.now(UTC).isoformat(),
     }
-    if isinstance(result, PaymentRefundRejectedPayload):
-        if any(
-            item.get("event") == PAYMENT_REFUND_REJECTED and item.get("operation_id") == operation_id
-            for item in saga.history
-        ):
-            return
+    saga.capture_compensation_id = None
+    refund_rejected = isinstance(result, PaymentRefundRejectedPayload)
+    if refund_rejected:
         entry["reason"] = result.reason
-    else:
-        saga.capture_compensation_id = None
-        if saga.step == "AWAITING_CAPTURE_COMPENSATION":
-            _complete_cancellation_if_ready(order, saga)
+    if saga.step == "AWAITING_CAPTURE_COMPENSATION":
+        _complete_cancellation_if_ready(session, order, saga, refund_rejected=refund_rejected)
     saga.history = [*saga.history, {**entry, "step": saga.step}]
 
 
@@ -551,8 +551,6 @@ async def apply_payment_result(
         saga.timed_out_authorization_id = None
         if isinstance(result, PaymentAuthorizedPayload):
             _queue_late_authorization_void(session, saga, result)
-        elif saga.step == "AWAITING_AUTHORIZATION_COMPENSATION":
-            _complete_cancellation_if_ready(order, saga)
     else:
         saga.authorization_deadline_at = None
         if isinstance(result, (PaymentAuthorizationRejectedPayload, PaymentAuthorizationFailedPayload)):
@@ -583,18 +581,51 @@ def _start_authorization_timeout(session: AsyncSession, saga: OrderSaga) -> None
     ]
 
 
-def _complete_cancellation_if_ready(order: Order, saga: OrderSaga) -> None:
+async def _payment_deadline(session: AsyncSession) -> datetime:
+    # clock_timestamp(), unlike now(), does not freeze at the start of a slow transaction.
+    now = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+    return now + PAYMENT_TIMEOUT
+
+
+def _complete_cancellation_if_ready(
+    session: AsyncSession, order: Order, saga: OrderSaga, *, refund_rejected: bool | None = None,
+) -> None:
+    """Cancel once stock and captured money are back.
+
+    A timed-out authorization does not hold the order: if it succeeds later,
+    `timed_out_authorization_id` still makes the Saga void it automatically.
+    """
     saga.expected_operation_id = None
+    if refund_rejected is None:
+        refund_rejected = any(item.get("event") == PAYMENT_REFUND_REJECTED for item in saga.history)
     if saga.capture_compensation_id is not None:
         saga.step = "AWAITING_CAPTURE_COMPENSATION"
-    elif (
-        saga.timed_out_authorization_id is not None
-        or saga.late_authorization_void_id is not None
-    ):
-        saga.step = "AWAITING_AUTHORIZATION_COMPENSATION"
+    elif refund_rejected:
+        saga.step = "CAPTURE_REFUND_REJECTED"
     else:
-        order.status = "CANCELLED"
-        saga.step = "CANCELLED"
+        _cancel(session, order, saga)
+
+
+def _cancel(session: AsyncSession, order: Order, saga: OrderSaga, *, reason: str | None = None) -> None:
+    """Finish the Saga as CANCELLED and tell the customer why."""
+    if reason is None:
+        # The first recorded reason is the failure that started the compensation.
+        reason = next((item["reason"] for item in saga.history if item.get("reason")), "cancelled")
+    order.status = "CANCELLED"
+    order.cancellation_reason = reason
+    saga.step = "CANCELLED"
+    saga.expected_operation_id = None
+    event = OrderCancelledPayload(order_id=order.id, user_id=order.user_id, reason=reason)
+    session.add(
+        OutboxMessage(
+            message_id=uuid4(),
+            order_id=order.id,
+            destination="notifications",
+            message_type=ORDER_CANCELLED,
+            sequence=1,
+            payload=event.model_dump(mode="json"),
+        )
+    )
 
 
 def _start_capture_compensation(
@@ -720,9 +751,7 @@ async def apply_stock_result(
         "at": datetime.now(UTC).isoformat(),
     }
     if isinstance(result, StockRejectedPayload):
-        order.status = "CANCELLED"
-        saga.step = "CANCELLED"
-        saga.expected_operation_id = None
+        _cancel(session, order, saga, reason=result.reason)
         entry["reason"] = result.reason
     else:
         await _queue_authorization(session, order, saga, result)
@@ -759,10 +788,9 @@ async def _queue_authorization(
     session.add_all(items)
 
     operation_id = uuid4()
-    transaction_started_at = (await session.execute(select(func.now()))).scalar_one()
     saga.step = "AWAITING_AUTHORIZATION"
     saga.expected_operation_id = operation_id
-    saga.authorization_deadline_at = transaction_started_at + PAYMENT_TIMEOUT
+    saga.authorization_deadline_at = await _payment_deadline(session)
     session.add(
         OutboxMessage(
             message_id=operation_id,
@@ -777,44 +805,29 @@ async def _queue_authorization(
     )
 
 
+async def process_pending_early_stock_release(session: AsyncSession) -> bool:
+    return await process_pending_stock_release(session, sequence=2)
+
+
+PROCESSORS = (
+    process_pending_stock_result,
+    process_pending_payment_result,
+    process_expired_authorization,
+    process_pending_stock_confirmation,
+    process_pending_payment_capture,
+    process_expired_capture,
+    process_pending_payment_void,
+    process_pending_early_stock_release,
+    process_pending_stock_release,
+    process_pending_stock_restore,
+    process_pending_capture_compensation,
+)
+
+
 async def main() -> None:
     configure_tracing()
     logging.basicConfig(level=logging.INFO)
-    while True:
-        try:
-            async with session_factory()() as session:
-                stock_processed = await process_pending_stock_result(session)
-                payment_processed = await process_pending_payment_result(session)
-                authorization_expired = await process_expired_authorization(session)
-                confirmation_processed = await process_pending_stock_confirmation(session)
-                capture_processed = await process_pending_payment_capture(session)
-                capture_expired = await process_expired_capture(session)
-                void_processed = await process_pending_payment_void(session)
-                release_after_reservation_processed = await process_pending_stock_release(
-                    session, sequence=2
-                )
-                release_processed = await process_pending_stock_release(session)
-                restore_processed = await process_pending_stock_restore(session)
-                capture_compensation_processed = await process_pending_capture_compensation(session)
-                if (
-                    stock_processed
-                    or payment_processed
-                    or authorization_expired
-                    or confirmation_processed
-                    or capture_processed
-                    or capture_expired
-                    or void_processed
-                    or release_after_reservation_processed
-                    or release_processed
-                    or restore_processed
-                    or capture_compensation_processed
-                ):
-                    continue
-        except (SQLAlchemyError, ValueError):
-            logger.exception("Orders result processing failed; will retry")
-            await asyncio.sleep(1)
-            continue
-        await asyncio.sleep(0.25)
+    await run_processors(session_factory(), PROCESSORS, logger)
 
 
 if __name__ == "__main__":

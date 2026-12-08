@@ -25,6 +25,7 @@ class OrderDetails(BaseModel):
     order_id: int
     status: str
     total_minor: int | None
+    cancellation_reason: str | None = None
     created_at: datetime
     history: list[dict]
 

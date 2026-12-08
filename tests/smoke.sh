@@ -6,6 +6,7 @@ project="shopflow-smoke-$$"
 export PAYMENTS_AUTHORIZE_500_PERCENT=0
 export PAYMENTS_LATENCY_P50_MS=250 PAYMENTS_LATENCY_P99_MS=800
 export GATEWAY_PORT=0
+export GATEWAY_AUTH_RATE_LIMIT=10000
 export PAYMENTS_DUPLICATE_CALLBACK_PERCENT=100
 export RABBITMQ_UI_PORT=0 JAEGER_UI_PORT=0 PROMETHEUS_PORT=0
 export PAYMENTS_MOCK_DECLINE_AUTHORIZATION=0 PAYMENTS_MOCK_DECLINE_CAPTURE=0 PAYMENTS_CAPTURE_TIMEOUT_PERCENT=0
@@ -110,7 +111,7 @@ printf 'PASS: two authorization callbacks, two capture callbacks, one capture an
 printf 'PASS: isolated databases, confirmed order, notification, and stock deduction\n'
 compose exec -T orders python - "$confirmed_trace" confirmed < tests/check_trace.py
 compose logs --no-color --no-log-prefix notifications-worker | awk -v trace="$confirmed_trace" '
-  /Confirmation email sent/ && index($0, "\"trace_id\": \"" trace "\"") { found=1 }
+  /Email sent type=ORDER_CONFIRMED/ && index($0, "\"trace_id\": \"" trace "\"") { found=1 }
   END { exit !found }
 '
 printf 'PASS: persisted context survived relay restart and matches Notifications logs\n'
@@ -198,8 +199,9 @@ await_value orders "SELECT count(*) FROM order_sagas WHERE order_id=$late_order 
 await_value catalog "SELECT status FROM reservation WHERE order_id=$late_order" RESTORED
 await_value catalog "SELECT on_hand || '/' || reserved FROM stock WHERE product_id=1" '1/0'
 await_value payments "SELECT count(*) FROM paymentoperation WHERE order_id=$late_order AND kind='CAPTURE' AND status='SUCCEEDED' AND amount_minor=1250" 1
-await_value orders "SELECT count(*) FROM outbox WHERE order_id=$late_order AND destination='notifications'" 0
-await_value notifications "SELECT count(*) FROM notifications WHERE order_id=$late_order" 0
+# No confirmation, only the cancellation email.
+await_value orders "SELECT string_agg(message_type, ',') FROM outbox WHERE order_id=$late_order AND destination='notifications'" order.cancelled.v1
+await_value notifications "SELECT string_agg(notification_type, ',') FROM notifications WHERE order_id=$late_order" ORDER_CANCELLED
 printf 'PASS: delayed capture, deadline, full refund, restored stock and cancelled order\n'
 
 export PAYMENTS_CAPTURE_TIMEOUT_PERCENT=0

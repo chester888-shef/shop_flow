@@ -1,16 +1,15 @@
 import asyncio
 import logging
 
-from shopflow_common.order_events import ORDER_CONFIRMED, OrderConfirmedPayload
 from shopflow_common.telemetry import configure_tracing, message_log_context
+from shopflow_common.worker import run_processors
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import session_factory
 from app.inbox_retry import policy
 from app.models import InboxMessage
-from app.services import record_order_confirmation
+from app.services import EVENTS, record_notification
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +20,7 @@ async def process_pending_notification(session: AsyncSession) -> bool:
             select(InboxMessage)
             .where(
                 *policy.ready(),
-                InboxMessage.message_type == ORDER_CONFIRMED,
+                InboxMessage.message_type.in_(EVENTS),
                 InboxMessage.sequence == 1,
             )
             .order_by(InboxMessage.received_at, InboxMessage.message_id)
@@ -33,18 +32,19 @@ async def process_pending_notification(session: AsyncSession) -> bool:
             return False
 
         created = False
+        schema, notification_type = EVENTS[message.message_type]
         async with policy.attempt(session, message):
-            payload = OrderConfirmedPayload.model_validate(message.payload)
+            payload = schema.model_validate(message.payload)
             if payload.order_id != message.order_id:
                 raise ValueError("Payload order_id must match the Inbox message")
-            created = await record_order_confirmation(session, payload)
+            created = await record_notification(session, notification_type, payload)
 
+    # Logged after commit: the database row is the record that the email was sent once.
     if created and message.processed_at is not None:
         with message_log_context(message.trace_headers):
             logger.info(
-                "Confirmation email sent order_id=%s user_id=%s",
-                payload.order_id,
-                payload.user_id,
+                "Email sent type=%s order_id=%s user_id=%s reason=%s",
+                notification_type, payload.order_id, payload.user_id, getattr(payload, "reason", None),
             )
     return True
 
@@ -52,16 +52,7 @@ async def process_pending_notification(session: AsyncSession) -> bool:
 async def main() -> None:
     configure_tracing()
     logging.basicConfig(level=logging.INFO)
-    while True:
-        try:
-            async with session_factory()() as session:
-                if await process_pending_notification(session):
-                    continue
-        except (SQLAlchemyError, ValueError):
-            logger.exception("Notification processing failed; will retry")
-            await asyncio.sleep(1)
-            continue
-        await asyncio.sleep(0.25)
+    await run_processors(session_factory(), [process_pending_notification], logger)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+MANUAL_REVIEW_STEPS = ("STOCK_RELEASE_REJECTED", "STOCK_RESTORE_REJECTED", "CAPTURE_REFUND_REJECTED")
+
 
 async def saga_metrics(session: AsyncSession) -> list[str]:
     counts = dict((await session.execute(text("""
@@ -10,6 +12,14 @@ async def saga_metrics(session: AsyncSession) -> list[str]:
     lines = ["# TYPE shopflow_sagas_completed_total counter"]
     for step in ("CONFIRMED", "CANCELLED"):
         lines.append(f'shopflow_sagas_completed_total{{result="{step}"}} {counts.get(step, 0)}')
+
+    # Sagas that a compensation could not finish; each one needs an operator (see the runbook).
+    review = dict((await session.execute(text("""
+        SELECT step, count(*) FROM order_sagas WHERE step = ANY(:steps) GROUP BY step
+    """), {"steps": list(MANUAL_REVIEW_STEPS)})).all())
+    lines.append("# TYPE shopflow_sagas_manual_review gauge")
+    for step in MANUAL_REVIEW_STEPS:
+        lines.append(f'shopflow_sagas_manual_review{{step="{step}"}} {review.get(step, 0)}')
 
     # History starts with the initial step. Several events can occur within one step.
     durations = await session.execute(text("""

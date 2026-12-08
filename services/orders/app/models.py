@@ -28,6 +28,7 @@ class Order(Base):
     user_id: Mapped[int]
     status: Mapped[str]
     total_minor: Mapped[int | None] = mapped_column(BigInteger)
+    cancellation_reason: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

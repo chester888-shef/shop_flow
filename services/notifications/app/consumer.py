@@ -3,11 +3,10 @@ from os import environ
 
 from aio_pika.abc import AbstractIncomingMessage
 from shopflow_common.messaging import MessageEnvelope, consume_messages
-from shopflow_common.order_events import ORDER_CONFIRMED, OrderConfirmedPayload
 
 from app.db import session_factory
 from app.inbox_retry import policy
-from app.services import store_order_confirmed
+from app.services import EVENTS, store_order_event
 
 QUEUE_NAME = "notifications.commands"
 
@@ -20,14 +19,15 @@ async def handle_message(message: AbstractIncomingMessage) -> None:
         await message.ack()
         return
 
-    if envelope.message_type != ORDER_CONFIRMED:
+    event = EVENTS.get(envelope.message_type)
+    if event is None:
         raise ValueError(f"Unsupported Notifications event: {envelope.message_type}")
-    payload = OrderConfirmedPayload.model_validate(envelope.payload)
+    payload = event[0].model_validate(envelope.payload)
     if envelope.order_id != payload.order_id:
         raise ValueError("Payload order_id must match the envelope")
 
     async with session_factory()() as session:
-        await store_order_confirmed(session, envelope, payload)
+        await store_order_event(session, envelope, payload)
     await message.ack()
 
 

@@ -19,8 +19,8 @@ from shopflow_common.payment_events import (
     VoidPaymentPayload,
 )
 from shopflow_common.telemetry import configure_tracing
+from shopflow_common.worker import run_processors
 from sqlalchemy import case, select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -48,6 +48,8 @@ def _call_provider() -> None:
         raise ValueError("PAYMENTS_OPERATION_500_PERCENT must be between 0 and 100")
     if random() * 100 < percent:
         raise ProviderError
+
+
 PaymentCommand = TypeVar(
     "PaymentCommand", CapturePaymentPayload, CompensateCapturePayload, VoidPaymentPayload
 )
@@ -229,30 +231,26 @@ async def main() -> None:
     authorize_timeout_percent = int(environ.get("PAYMENTS_AUTHORIZE_TIMEOUT_PERCENT", "0"))
     if not 0 <= authorize_timeout_percent <= 100:
         raise ValueError("PAYMENTS_AUTHORIZE_TIMEOUT_PERCENT must be between 0 and 100")
-    while True:
-        try:
-            async with session_factory()() as session:
-                authorization_processed = await process_pending_authorization(
-                    session, decline=decline,
-                    callback_delay=timedelta(seconds=40) if random() * 100 < authorize_timeout_percent else None,
-                )
-                compensation_processed = await process_pending_capture_compensation(session)
-                capture_processed = await process_pending_capture(
-                    session, decline=mock_capture_decline == "1",
-                    callback_delay=timedelta(seconds=40) if random() * 100 < timeout_percent else None,
-                )
-                void_processed = await process_pending_void(session)
-                refund_processed = await process_pending_refund(session)
-                if (
-                    authorization_processed or compensation_processed or capture_processed
-                    or void_processed or refund_processed
-                ):
-                    continue
-        except (SQLAlchemyError, ValueError):
-            logger.exception("Payment command processing failed; will retry")
-            await asyncio.sleep(1)
-            continue
-        await asyncio.sleep(0.25)
+
+    def delay(percent: int) -> timedelta | None:
+        """The mock answers late (after the 30 s Saga deadline) for this share of commands."""
+        return timedelta(seconds=40) if random() * 100 < percent else None
+
+    async def authorize(session: AsyncSession) -> bool:
+        return await process_pending_authorization(
+            session, decline=decline, callback_delay=delay(authorize_timeout_percent),
+        )
+
+    async def capture(session: AsyncSession) -> bool:
+        return await process_pending_capture(
+            session, decline=mock_capture_decline == "1", callback_delay=delay(timeout_percent),
+        )
+
+    await run_processors(
+        session_factory(),
+        (authorize, process_pending_capture_compensation, capture, process_pending_void, process_pending_refund),
+        logger,
+    )
 
 
 if __name__ == "__main__":

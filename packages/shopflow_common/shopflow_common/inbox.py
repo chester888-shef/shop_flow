@@ -2,7 +2,7 @@ import argparse
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from os import environ
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -17,10 +17,12 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Mapped, aliased, mapped_column
 
-from shopflow_common.messaging import MessageEnvelope, rejected_queue
+from shopflow_common.messaging import COMMANDS, MessageEnvelope, inbox_exchange, rejected_queue
 from shopflow_common.telemetry import current_trace_headers, message_span
 
 MAX_ATTEMPTS = 5
+# Dead letters that return money or stock are retried on their own at this interval.
+MAX_REDRIVE_DELAY = timedelta(seconds=60)
 logger = logging.getLogger(__name__)
 
 
@@ -85,19 +87,35 @@ def _error_summary(error: Exception) -> str:
 
 
 class InboxPolicy:
-    def __init__(self, service: str, inbox: type[InboxFields], outbox: type[OutboxFields]) -> None:
+    """Retry, dead-letter and replay rules for one service's Inbox.
+
+    After MAX_ATTEMPTS a message is dead-lettered: it is listed by the DLQ CLI, counted
+    in `shopflow_dlq_unresolved` and announced in `<service>.dlq`. Most dead letters wait
+    for a manual replay. Types in `redrive_types` (compensations and results that trigger
+    them) are also retried automatically every MAX_REDRIVE_DELAY, because a saga must
+    never stop halfway through returning stock or money.
+    """
+
+    def __init__(
+        self, service: str, inbox: type[InboxFields], outbox: type[OutboxFields],
+        *, redrive_types: Iterable[str] = (),
+    ) -> None:
         self.service = service
         self.inbox = inbox
         self.outbox = outbox
+        self.redrive_types = frozenset(redrive_types)
         self.dlq_queue = f"{service}.dlq"
         self.dead_letter_type = f"{service}.inbox.dead_lettered.v1"
         self.replay_type = f"{service}.inbox.replay.v1"
 
     def ready(self):
         inbox = self.inbox
+        not_dead = inbox.dead_lettered_at.is_(None)
+        if self.redrive_types:
+            not_dead = not_dead | inbox.message_type.in_(self.redrive_types)
         return (
             inbox.processed_at.is_(None),
-            inbox.dead_lettered_at.is_(None),
+            not_dead,
             inbox.next_attempt_at.is_(None) | (inbox.next_attempt_at <= func.now()),
         )
 
@@ -145,11 +163,15 @@ class InboxPolicy:
             "Inbox processing failed service=%s order_id=%s message_id=%s attempt=%s error=%s",
             self.service, message.order_id, message.message_id, attempt, message.last_error,
         )
+        backoff = min(timedelta(seconds=2 ** min(attempt - 1, 16)), MAX_REDRIVE_DELAY)
         if attempt < MAX_ATTEMPTS:
-            message.next_attempt_at = now + timedelta(seconds=2 ** (attempt - 1))
+            message.next_attempt_at = now + backoff
             return
 
-        message.next_attempt_at = None
+        redrive = message.message_type in self.redrive_types
+        message.next_attempt_at = now + backoff if redrive else None
+        if message.dead_lettered_at is not None:
+            return  # An automatic redrive failed again; the dead letter is already announced.
         message.dead_lettered_at = now
         session.add(self.outbox(
             message_id=uuid4(), order_id=message.order_id, destination=self.dlq_queue,
@@ -219,13 +241,14 @@ async def browse_rejected(
             if requeue_id is None:
                 found.append(entry)
             elif message.message_id == requeue_id:
-                await channel.default_exchange.publish(
+                exchange = await channel.get_exchange(inbox_exchange(service), ensure=False)
+                await exchange.publish(
                     Message(
                         body=message.body, content_type=message.content_type,
                         delivery_mode=DeliveryMode.PERSISTENT, message_id=message.message_id,
                         headers=message.headers,
                     ),
-                    routing_key=f"{service}.commands", mandatory=True, timeout=5,
+                    routing_key=COMMANDS, mandatory=True, timeout=5,
                 )
                 await message.ack()
                 return [entry]
@@ -265,7 +288,7 @@ def run_dlq_cli(sessions: async_sessionmaker[AsyncSession], policy: InboxPolicy)
             inbox = policy.inbox
             statement = (
                 select(inbox)
-                .where(inbox.dead_lettered_at.is_not(None))
+                .where(inbox.dead_lettered_at.is_not(None), inbox.processed_at.is_(None))
                 .order_by(inbox.dead_lettered_at, inbox.message_id)
                 .limit(args.limit)
             )
@@ -276,6 +299,10 @@ def run_dlq_cli(sessions: async_sessionmaker[AsyncSession], policy: InboxPolicy)
                     "failed_attempts": message.failed_attempts, "error": message.last_error,
                     "dead_lettered_at": message.dead_lettered_at.isoformat(),
                     "replay_pending": message.replay_request_id is not None,
+                    "auto_redrive_at": (
+                        message.next_attempt_at.isoformat()
+                        if message.message_type in policy.redrive_types and message.next_attempt_at else None
+                    ),
                 }))
         return 0
 

@@ -3,7 +3,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from uuid import UUID
 
-from aio_pika import DeliveryMode, Message, connect_robust
+from aio_pika import DeliveryMode, ExchangeType, Message, connect_robust
 from aio_pika.abc import AbstractChannel, AbstractIncomingMessage
 from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, Field
@@ -23,8 +23,35 @@ class MessageEnvelope(BaseModel):
     payload: dict
 
 
+COMMANDS, DLQ, REJECTED = "commands", "dlq", "rejected"
+
+
 def rejected_queue(service: str) -> str:
-    return f"{service}.rejected"
+    return f"{service}.{REJECTED}"
+
+
+def inbox_exchange(service: str) -> str:
+    """The only way into a service's queues.
+
+    Publishing to the default exchange would reach any queue, so every service publishes
+    to named exchanges instead, and RabbitMQ write permissions say which ones it may use
+    (for example, Notifications cannot send commands to Payments).
+    """
+    return f"{service}.in"
+
+
+def route(destination: str) -> tuple[str, str]:
+    """Outbox destination ("payments" or "orders.dlq") -> exchange and routing key."""
+    service, _, kind = destination.partition(".")
+    return inbox_exchange(service), kind or COMMANDS
+
+
+async def declare_topology(channel: AbstractChannel, service: str) -> None:
+    """Declare the service's own exchange and queues; the broker definitions hold the same."""
+    exchange = await channel.declare_exchange(inbox_exchange(service), ExchangeType.DIRECT, durable=True)
+    for kind in (COMMANDS, DLQ, REJECTED):
+        queue = await channel.declare_queue(f"{service}.{kind}", durable=True)
+        await queue.bind(exchange, routing_key=kind)
 
 
 def _is_outage(error: Exception) -> bool:
@@ -59,8 +86,8 @@ async def deliver(
                 message.message_id, attempt, type(error).__name__,
             )
             if attempt == MAX_DELIVERY_ATTEMPTS:
-                queue = await channel.declare_queue(rejected_queue(service), durable=True)
-                await channel.default_exchange.publish(
+                exchange = await channel.get_exchange(inbox_exchange(service), ensure=False)
+                await exchange.publish(
                     Message(
                         body=message.body,
                         content_type=message.content_type,
@@ -68,7 +95,7 @@ async def deliver(
                         message_id=message.message_id,
                         headers={**(message.headers or {}), "x-error": type(error).__name__},
                     ),
-                    routing_key=queue.name,
+                    routing_key=REJECTED,
                     mandatory=True,
                     timeout=5,
                 )
@@ -87,8 +114,9 @@ async def consume_messages(
     async with connection:
         channel = await connection.channel()
         await channel.set_qos(prefetch_count=1)
-        queue = await channel.declare_queue(queue_name, durable=True)
         service = queue_name.split(".", 1)[0]
+        await declare_topology(channel, service)
+        queue = await channel.declare_queue(queue_name, durable=True)
 
         async with queue.iterator() as deliveries:
             async for message in deliveries:

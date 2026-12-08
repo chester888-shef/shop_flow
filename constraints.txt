@@ -1,0 +1,23 @@
+# Exact versions for every image and the test environment (pip install -c constraints.txt).
+# requirements.txt files keep compatible ranges; update a pin here and rerun the tests.
+aio-pika==10.2.3
+alembic==1.20.1
+argon2-cffi==25.1.0
+asyncpg==0.32.0
+cryptography==51.0.1
+fastapi==0.165.2
+httpx==0.29.0
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1
+opentelemetry-sdk==1.46.1
+pwdlib==0.4.2
+pydantic==2.14.4
+PyJWT==2.15.1
+python-multipart==0.0.34
+redis==7.4.1
+SQLAlchemy==2.1.10
+uvicorn==0.56.0
+pytest==9.2.0
+pytest-asyncio==1.5.0
+testcontainers==4.15.0

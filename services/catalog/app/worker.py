@@ -31,9 +31,9 @@ from shopflow_common.stock_events import (
     StockRestoredPayload,
 )
 from shopflow_common.telemetry import configure_tracing
+from shopflow_common.worker import run_processors
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -310,29 +310,24 @@ async def _store_reservation_result(
             raise ValueError("Catalog result sequence was reused with another operation ID")
 
 
+async def process_pending_early_release_command(session: AsyncSession) -> bool:
+    return await process_pending_release_command(session, sequence=2)
+
+
+PROCESSORS = (
+    process_pending_reservation,
+    process_pending_confirm_command,
+    process_pending_early_release_command,
+    process_pending_release_command,
+    process_pending_restore_command,
+    expire_one_reservation,
+)
+
+
 async def main() -> None:
     configure_tracing()
     logging.basicConfig(level=logging.INFO)
-    while True:
-        try:
-            async with session_factory()() as session:
-                reserved = await process_pending_reservation(session)
-                confirmed = await process_pending_confirm_command(session)
-                released_after_reservation = await process_pending_release_command(
-                    session, sequence=2
-                )
-                released = await process_pending_release_command(session)
-                restored = await process_pending_restore_command(session)
-                expired = await expire_one_reservation(session)
-                if (
-                    expired or reserved or confirmed or released_after_reservation or released or restored
-                ):
-                    continue
-        except (SQLAlchemyError, ValueError):
-            logger.exception("Catalog reservation processing failed; will retry")
-            await asyncio.sleep(1)
-            continue
-        await asyncio.sleep(0.25)
+    await run_processors(session_factory(), PROCESSORS, logger)
 
 
 if __name__ == "__main__":

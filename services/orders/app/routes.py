@@ -42,5 +42,5 @@ async def get_order(
     order, history = result
     return OrderDetails(
         order_id=order.id, status=order.status, total_minor=order.total_minor,
-        created_at=order.created_at, history=history,
+        cancellation_reason=order.cancellation_reason, created_at=order.created_at, history=history,
     )

@@ -94,9 +94,9 @@ async def main(service: str, order_id: int) -> None:
 
         async with await connect(amqp_url, timeout=5) as redelivery:
             publisher = await redelivery.channel(publisher_confirms=True, on_return_raises=True)
-            await publisher.default_exchange.publish(
-                Message(json.dumps(original).encode()), routing_key=f"{service}.commands",
-            )
+            # Service users may not use the default exchange; this is the service's own entry.
+            exchange = await publisher.get_exchange(f"{service}.in", ensure=False)
+            await exchange.publish(Message(json.dumps(original).encode()), routing_key="commands")
         await asyncio.sleep(0.75)
         assert await database.fetchval(effect_sql) == expected
         assert await database.fetchval(

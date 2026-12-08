@@ -32,3 +32,12 @@ def test_aggregate_marks_the_missing_part():
     body = json.loads(_aggregate(order, products=[], payments=None).body)
     assert body["partial"] is True and body["unavailable"] == ["payments"]
     assert body["order"] == {"order_id": 1} and body["payment"] is None
+
+
+def test_limit_keys_keep_one_user_in_one_cluster_slot():
+    from app.rate_limit import ORDER_LIMIT, REQUEST_LIMIT, client_limits, user_limits
+
+    assert user_limits("42", create_order=True) == [
+        ("shopflow:rate-limit:{42}:all", REQUEST_LIMIT), ("shopflow:rate-limit:{42}:create-order", ORDER_LIMIT),
+    ]
+    assert [key for key, _ in client_limits("10.0.0.1", "auth")] == ["shopflow:rate-limit:{ip:10.0.0.1}:auth"]

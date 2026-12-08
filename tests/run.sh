@@ -11,7 +11,7 @@ if [[ "$endpoint" == *colima* ]]; then
   export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
 fi
 status=0
-for target in tests/contracts services/*/tests; do
+for target in tests/common tests/contracts tests/broker services/*/tests; do
   printf '\n== %s\n' "$target"
   python -m pytest -q "$target" "$@"
   code=$?

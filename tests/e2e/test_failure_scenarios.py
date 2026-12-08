@@ -27,6 +27,8 @@ class Stack:
         self.env = {
             **os.environ, "COMPOSE_PROJECT_NAME": PROJECT, "GATEWAY_PORT": "0",
             "RABBITMQ_UI_PORT": "0", "JAEGER_UI_PORT": "0", "PROMETHEUS_PORT": "0",
+            # Every test user registers from the same address.
+            "GATEWAY_AUTH_RATE_LIMIT": "10000",
         }
         for name in [n for n in self.env if n.startswith("PAYMENTS_")]:
             del self.env[name]
@@ -145,6 +147,11 @@ def test_authorize_500_releases_stock_and_cancels(stack, chaos):
     assert stack.stock(product) == "3/0" and stack.captures(order_id) == "0"
     assert "authorization_provider_error" in stack.sql(
         "orders", f"SELECT history FROM order_sagas WHERE order_id={order_id}")
+    assert stack.sql("orders", f"SELECT cancellation_reason FROM orders WHERE id={order_id}") \
+        == "authorization_provider_error"
+    # The customer is told about the cancellation, once.
+    stack.await_value("notifications", "SELECT count(*) FROM notifications "
+                      f"WHERE order_id={order_id} AND notification_type='ORDER_CANCELLED'", 1)
 
 
 def test_killed_orders_service_resumes_the_saga(stack, chaos):
@@ -193,10 +200,13 @@ def test_late_authorization_success_after_timeout_is_voided(stack, chaos):
     chaos("payments-worker", PAYMENTS_AUTHORIZE_TIMEOUT_PERCENT="100")
     product = stack.product(3)
     order_id = stack.order(product)
+    # The order is cancelled once the stock is back; the late authorization is voided after that.
     stack.status(order_id, "CANCELLED", timeout=120)
+    assert stack.sql("orders", f"SELECT cancellation_reason FROM orders WHERE id={order_id}") \
+        == "authorization_timeout"
+    stack.await_value("payments", "SELECT count(*) FROM paymentoperation "
+                      f"WHERE order_id={order_id} AND kind='VOID' AND status='SUCCEEDED'", 1, timeout=90)
     assert stack.stock(product) == "3/0" and stack.captures(order_id) == "0"
-    assert stack.sql("payments", "SELECT count(*) FROM paymentoperation "
-                     f"WHERE order_id={order_id} AND kind='VOID' AND status='SUCCEEDED'") == "1"
 
 
 def test_capture_500_until_the_deadline_rolls_the_order_back(stack, chaos):
@@ -206,12 +216,8 @@ def test_capture_500_until_the_deadline_rolls_the_order_back(stack, chaos):
     stack.await_value("orders", f"SELECT step FROM order_sagas WHERE order_id={order_id}",
                       "AWAITING_CAPTURE_COMPENSATION", timeout=90)
     chaos("payments-worker", PAYMENTS_OPERATION_500_PERCENT="0")
-    # The compensation command may have exhausted its retries; replay it as the runbook says.
-    dead = stack.sql("payments", f"SELECT message_id FROM inbox WHERE order_id={order_id} "
-                     "AND message_type='payments.compensate_capture.v1' AND dead_lettered_at IS NOT NULL")
-    if dead:
-        stack.compose("exec", "-T", "payments", "python", "-m", "app.dlq", "replay", dead)
-    stack.status(order_id, "CANCELLED", timeout=90)
+    # No manual replay: a dead-lettered compensation is retried automatically (at most every 60 s).
+    stack.status(order_id, "CANCELLED", timeout=120)
     assert stack.stock(product) == "3/0" and stack.captures(order_id) == "0"
 
 

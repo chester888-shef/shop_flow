@@ -31,7 +31,7 @@ x-orders: &orders-image
     <<: *trace-environment
     OTEL_SERVICE_NAME: shopflow-orders
     ORDERS_DATABASE_URL: postgresql+asyncpg://shopflow_orders:orders_local@postgres/orders
-    ORDERS_AMQP_URL: amqp://shopflow:shopflow_local@rabbitmq/
+    ORDERS_AMQP_URL: amqp://shopflow_orders:orders_broker_local@rabbitmq/
     AUTH_JWKS_URL: http://identity:8000/.well-known/jwks.json
 
 x-catalog: &catalog-image
@@ -43,7 +43,7 @@ x-catalog: &catalog-image
     <<: *trace-environment
     OTEL_SERVICE_NAME: shopflow-catalog
     CATALOG_DATABASE_URL: postgresql+asyncpg://shopflow_catalog:catalog_local@postgres/catalog
-    CATALOG_AMQP_URL: amqp://shopflow:shopflow_local@rabbitmq/
+    CATALOG_AMQP_URL: amqp://shopflow_catalog:catalog_broker_local@rabbitmq/
     AUTH_JWKS_URL: http://identity:8000/.well-known/jwks.json
 
 x-payments: &payments-image
@@ -55,7 +55,7 @@ x-payments: &payments-image
     <<: *trace-environment
     OTEL_SERVICE_NAME: shopflow-payments
     PAYMENTS_DATABASE_URL: postgresql+asyncpg://shopflow_payments:payments_local@postgres/payments
-    PAYMENTS_AMQP_URL: amqp://shopflow:shopflow_local@rabbitmq/
+    PAYMENTS_AMQP_URL: amqp://shopflow_payments:payments_broker_local@rabbitmq/
     AUTH_JWKS_URL: http://identity:8000/.well-known/jwks.json
     PAYMENTS_MOCK_DECLINE_AUTHORIZATION: ${PAYMENTS_MOCK_DECLINE_AUTHORIZATION:-0}
     PAYMENTS_LATENCY_P50_MS: ${PAYMENTS_LATENCY_P50_MS:-0}
@@ -76,7 +76,7 @@ x-notifications: &notifications-image
     <<: *trace-environment
     OTEL_SERVICE_NAME: shopflow-notifications
     NOTIFICATIONS_DATABASE_URL: postgresql+asyncpg://shopflow_notifications:notifications_local@postgres/notifications
-    NOTIFICATIONS_AMQP_URL: amqp://shopflow:shopflow_local@rabbitmq/
+    NOTIFICATIONS_AMQP_URL: amqp://shopflow_notifications:notifications_broker_local@rabbitmq/
 
 x-identity: &identity-image
   image: ${COMPOSE_PROJECT_NAME:-shopflow}-identity:local
@@ -141,11 +141,11 @@ services:
     <<: *runtime
     image: rabbitmq:4-management
     hostname: rabbitmq
-    environment:
-      RABBITMQ_DEFAULT_USER: shopflow
-      RABBITMQ_DEFAULT_PASS: shopflow_local
+    # One user per service; write permissions decide whose exchanges it may publish to.
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
+      - ./infra/rabbitmq/definitions.conf:/etc/rabbitmq/conf.d/20-definitions.conf:ro
+      - ./infra/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
     ports:
       - "127.0.0.1:${RABBITMQ_UI_PORT:-15672}:15672"
     healthcheck:
@@ -216,6 +216,7 @@ services:
       CATALOG_URL: http://catalog:8000
       PAYMENTS_URL: http://payments:8000
       REDIS_URL: redis://redis:6379/0
+      GATEWAY_AUTH_RATE_LIMIT: ${GATEWAY_AUTH_RATE_LIMIT:-20}
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
     depends_on:

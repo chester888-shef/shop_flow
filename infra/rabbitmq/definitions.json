@@ -1,0 +1,300 @@
+{
+  "users": [
+    {
+      "name": "shopflow",
+      "password_hash": "Q6kSoyktE3sMUdFsCBgPknyaohACLQx2PLyaPTVild+Lf401",
+      "hashing_algorithm": "rabbit_password_hashing_sha256",
+      "tags": [
+        "administrator"
+      ]
+    },
+    {
+      "name": "shopflow_orders",
+      "password_hash": "cmWgvfOPIJ7U584mEOa9XpCk6E2BQwuJdlehCg+0Gl8ygTDt",
+      "hashing_algorithm": "rabbit_password_hashing_sha256",
+      "tags": []
+    },
+    {
+      "name": "shopflow_catalog",
+      "password_hash": "M7URTGfaOOMqr9cL/UjvB2IyMz1JX+dbm2Fv8lm16zRmyv0g",
+      "hashing_algorithm": "rabbit_password_hashing_sha256",
+      "tags": []
+    },
+    {
+      "name": "shopflow_payments",
+      "password_hash": "GuEGnoVwAlXCMAObT3dO91O8tl5cpGOIDhNx0fafLyVeRudf",
+      "hashing_algorithm": "rabbit_password_hashing_sha256",
+      "tags": []
+    },
+    {
+      "name": "shopflow_notifications",
+      "password_hash": "NOrYqlyGazmO8ID+qK9VQEvgdhdqwPuCKTsiPl3MKSKcUMH6",
+      "hashing_algorithm": "rabbit_password_hashing_sha256",
+      "tags": []
+    }
+  ],
+  "vhosts": [
+    {
+      "name": "/"
+    }
+  ],
+  "permissions": [
+    {
+      "user": "shopflow",
+      "vhost": "/",
+      "configure": ".*",
+      "write": ".*",
+      "read": ".*"
+    },
+    {
+      "user": "shopflow_orders",
+      "vhost": "/",
+      "configure": "^orders\\.",
+      "read": "^orders\\.",
+      "write": "^(orders\\..*|catalog\\.in|payments\\.in|notifications\\.in)$"
+    },
+    {
+      "user": "shopflow_catalog",
+      "vhost": "/",
+      "configure": "^catalog\\.",
+      "read": "^catalog\\.",
+      "write": "^(catalog\\..*|orders\\.in)$"
+    },
+    {
+      "user": "shopflow_payments",
+      "vhost": "/",
+      "configure": "^payments\\.",
+      "read": "^payments\\.",
+      "write": "^(payments\\..*|orders\\.in)$"
+    },
+    {
+      "user": "shopflow_notifications",
+      "vhost": "/",
+      "configure": "^notifications\\.",
+      "read": "^notifications\\.",
+      "write": "^(notifications\\..*)$"
+    }
+  ],
+  "exchanges": [
+    {
+      "name": "orders.in",
+      "vhost": "/",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "catalog.in",
+      "vhost": "/",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "payments.in",
+      "vhost": "/",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "notifications.in",
+      "vhost": "/",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    }
+  ],
+  "queues": [
+    {
+      "name": "orders.commands",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "orders.dlq",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "orders.rejected",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "catalog.commands",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "catalog.dlq",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "catalog.rejected",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "payments.commands",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "payments.dlq",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "payments.rejected",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "notifications.commands",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "notifications.dlq",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    },
+    {
+      "name": "notifications.rejected",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {}
+    }
+  ],
+  "bindings": [
+    {
+      "source": "orders.in",
+      "vhost": "/",
+      "destination": "orders.commands",
+      "destination_type": "queue",
+      "routing_key": "commands",
+      "arguments": {}
+    },
+    {
+      "source": "orders.in",
+      "vhost": "/",
+      "destination": "orders.dlq",
+      "destination_type": "queue",
+      "routing_key": "dlq",
+      "arguments": {}
+    },
+    {
+      "source": "orders.in",
+      "vhost": "/",
+      "destination": "orders.rejected",
+      "destination_type": "queue",
+      "routing_key": "rejected",
+      "arguments": {}
+    },
+    {
+      "source": "catalog.in",
+      "vhost": "/",
+      "destination": "catalog.commands",
+      "destination_type": "queue",
+      "routing_key": "commands",
+      "arguments": {}
+    },
+    {
+      "source": "catalog.in",
+      "vhost": "/",
+      "destination": "catalog.dlq",
+      "destination_type": "queue",
+      "routing_key": "dlq",
+      "arguments": {}
+    },
+    {
+      "source": "catalog.in",
+      "vhost": "/",
+      "destination": "catalog.rejected",
+      "destination_type": "queue",
+      "routing_key": "rejected",
+      "arguments": {}
+    },
+    {
+      "source": "payments.in",
+      "vhost": "/",
+      "destination": "payments.commands",
+      "destination_type": "queue",
+      "routing_key": "commands",
+      "arguments": {}
+    },
+    {
+      "source": "payments.in",
+      "vhost": "/",
+      "destination": "payments.dlq",
+      "destination_type": "queue",
+      "routing_key": "dlq",
+      "arguments": {}
+    },
+    {
+      "source": "payments.in",
+      "vhost": "/",
+      "destination": "payments.rejected",
+      "destination_type": "queue",
+      "routing_key": "rejected",
+      "arguments": {}
+    },
+    {
+      "source": "notifications.in",
+      "vhost": "/",
+      "destination": "notifications.commands",
+      "destination_type": "queue",
+      "routing_key": "commands",
+      "arguments": {}
+    },
+    {
+      "source": "notifications.in",
+      "vhost": "/",
+      "destination": "notifications.dlq",
+      "destination_type": "queue",
+      "routing_key": "dlq",
+      "arguments": {}
+    },
+    {
+      "source": "notifications.in",
+      "vhost": "/",
+      "destination": "notifications.rejected",
+      "destination_type": "queue",
+      "routing_key": "rejected",
+      "arguments": {}
+    }
+  ]
+}

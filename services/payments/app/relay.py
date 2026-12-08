@@ -20,9 +20,6 @@ def duplicate_callback_id(message_id: UUID, destination: str, *, percent: int) -
     return None
 
 
-# Every destination of this Outbox, including its own replay requests.
-QUEUES = ("orders.commands", "payments.commands")
-
 
 async def main() -> None:
     logging.basicConfig(level=logging.INFO)
@@ -33,7 +30,7 @@ async def main() -> None:
         environ["PAYMENTS_AMQP_URL"], session_factory(), OutboxMessage.__table__,
         eligible=or_(OutboxMessage.publish_after.is_(None), OutboxMessage.publish_after <= func.now()),
         duplicate_id=partial(duplicate_callback_id, percent=percent) if percent else None,
-        declare_queues=(policy.dlq_queue, *QUEUES),
+        service=policy.service,
     )
 
 

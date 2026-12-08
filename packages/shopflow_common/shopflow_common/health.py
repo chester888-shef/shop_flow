@@ -57,7 +57,8 @@ def install_metrics(app: FastAPI, factory, *, broker_env: str, saga_metrics=None
         async with factory()() as session:
             backlog, dead = (await session.execute(text("""
                 SELECT (SELECT count(*) FROM outbox WHERE published_at IS NULL),
-                       (SELECT count(*) FROM inbox WHERE dead_lettered_at IS NOT NULL)
+                       (SELECT count(*) FROM inbox
+                        WHERE dead_lettered_at IS NOT NULL AND processed_at IS NULL)
             """))).one()
             lines = [
                 "# TYPE shopflow_outbox_backlog gauge", f"shopflow_outbox_backlog {backlog}",

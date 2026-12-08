@@ -1,13 +1,25 @@
+from pydantic import BaseModel
 from shopflow_common.messaging import MessageEnvelope
-from shopflow_common.order_events import OrderConfirmedPayload
+from shopflow_common.order_events import (
+    ORDER_CANCELLED,
+    ORDER_CONFIRMED,
+    OrderCancelledPayload,
+    OrderConfirmedPayload,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import InboxMessage, Notification
 
+# Event type -> payload schema and the kind of email it produces.
+EVENTS: dict[str, tuple[type[BaseModel], str]] = {
+    ORDER_CONFIRMED: (OrderConfirmedPayload, "ORDER_CONFIRMED"),
+    ORDER_CANCELLED: (OrderCancelledPayload, "ORDER_CANCELLED"),
+}
 
-async def store_order_confirmed(
-    session: AsyncSession, envelope: MessageEnvelope, payload: OrderConfirmedPayload
+
+async def store_order_event(
+    session: AsyncSession, envelope: MessageEnvelope, payload: BaseModel
 ) -> None:
     statement = (
         insert(InboxMessage)
@@ -24,15 +36,16 @@ async def store_order_confirmed(
         await session.execute(statement)
 
 
-async def record_order_confirmation(
-    session: AsyncSession, payload: OrderConfirmedPayload
+async def record_notification(
+    session: AsyncSession, notification_type: str, payload: OrderConfirmedPayload | OrderCancelledPayload
 ) -> bool:
+    """Save the email once per order and kind; False if it was already sent."""
     statement = (
         insert(Notification)
         .values(
             order_id=payload.order_id,
             user_id=payload.user_id,
-            notification_type="ORDER_CONFIRMED",
+            notification_type=notification_type,
             status="SENT",
         )
         .on_conflict_do_nothing(index_elements=["order_id", "notification_type"])

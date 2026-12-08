@@ -1,7 +1,7 @@
-alembic
-aio-pika
-asyncpg
-fastapi
+aio-pika>=9.4,<11
+alembic>=1.13,<2
+asyncpg>=0.29,<1
+fastapi>=0.115,<1
 pydantic>=2,<3
 sqlalchemy[asyncio]>=2,<3
-uvicorn
+uvicorn>=0.30,<1

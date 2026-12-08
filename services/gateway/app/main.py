@@ -5,7 +5,7 @@ from os import environ
 from typing import Annotated, Literal
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Path, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from opentelemetry.trace import get_current_span
@@ -14,13 +14,13 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from shopflow_common.auth import Principal, bearer, require_scope
 
-from app.rate_limit import retry_after
+from app.rate_limit import Limits, client_limits, retry_after, user_limits
 from app.upstreams import Upstreams, UpstreamUnavailable
 
 Reader = Annotated[Principal, Depends(require_scope("orders:read", token_use="user"))]
 Writer = Annotated[Principal, Depends(require_scope("orders:write", token_use="user"))]
 Bearer = Annotated[HTTPAuthorizationCredentials, Depends(bearer)]
-OrderId = Annotated[int, Path(gt=0, le=2**31 - 1)]
+ResourceId = Annotated[int, Path(gt=0, le=2**31 - 1)]
 
 
 @asynccontextmanager
@@ -62,6 +62,8 @@ async def health_details(request: Request) -> dict[str, dict[str, str]]:
 async def auth_proxy(
     action: Literal["register", "login", "refresh"], body: dict, request: Request,
 ) -> JSONResponse:
+    # Anonymous endpoints are limited per client address against password guessing.
+    await _enforce_limit(request, client_limits(_client_address(request), "auth"))
     upstreams: Upstreams = request.app.state.upstreams
     try:
         response = await upstreams.request("identity", "POST", f"/auth/{action}", json=body)
@@ -78,7 +80,7 @@ async def create_order(
     credentials: Bearer,
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255)],
 ) -> JSONResponse:
-    await _enforce_limit(request, principal.subject, create_order=True)
+    await _enforce_limit(request, user_limits(principal.subject, create_order=True))
     upstreams: Upstreams = request.app.state.upstreams
     try:
         response = await upstreams.request(
@@ -92,9 +94,9 @@ async def create_order(
 
 @app.get("/orders/{order_id}")
 async def proxy_order(
-    order_id: OrderId, request: Request, principal: Reader, credentials: Bearer,
+    order_id: ResourceId, request: Request, principal: Reader, credentials: Bearer,
 ) -> JSONResponse:
-    await _enforce_limit(request, principal.subject, create_order=False)
+    await _enforce_limit(request, user_limits(principal.subject, create_order=False))
     upstreams: Upstreams = request.app.state.upstreams
     try:
         response = await upstreams.request(
@@ -108,9 +110,9 @@ async def proxy_order(
 
 @app.get("/me/orders/{order_id}")
 async def get_order(
-    order_id: OrderId, request: Request, principal: Reader, credentials: Bearer,
+    order_id: ResourceId, request: Request, principal: Reader, credentials: Bearer,
 ) -> JSONResponse:
-    await _enforce_limit(request, principal.subject, create_order=False)
+    await _enforce_limit(request, user_limits(principal.subject, create_order=False))
     upstreams: Upstreams = request.app.state.upstreams
     try:
         order_response = await upstreams.request(
@@ -135,9 +137,39 @@ async def get_order(
     return _aggregate(order_response, products=products, payments=payments)
 
 
-async def _enforce_limit(request: Request, user_id: str, *, create_order: bool) -> None:
+@app.get("/catalog/products")
+async def list_products(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    after_id: Annotated[int, Query(ge=0)] = 0,
+) -> JSONResponse:
+    await _enforce_limit(request, client_limits(_client_address(request), "catalog"))
+    return await _proxy_catalog(request, f"/catalog/products?limit={limit}&after_id={after_id}")
+
+
+@app.get("/catalog/products/{product_id}")
+async def get_product(product_id: ResourceId, request: Request) -> JSONResponse:
+    await _enforce_limit(request, client_limits(_client_address(request), "catalog"))
+    return await _proxy_catalog(request, f"/catalog/products/{product_id}")
+
+
+async def _proxy_catalog(request: Request, path: str) -> JSONResponse:
+    upstreams: Upstreams = request.app.state.upstreams
     try:
-        wait_seconds = await retry_after(request.app.state.redis, user_id, create_order=create_order)
+        response = await upstreams.request("catalog", "GET", path)
+    except UpstreamUnavailable as exc:
+        raise HTTPException(503, "Catalog unavailable") from exc
+    return _proxy_response(response)
+
+
+def _client_address(request: Request) -> str:
+    # The Gateway is the edge: X-Forwarded-For would let a client choose its own bucket.
+    return request.client.host if request.client else "unknown"
+
+
+async def _enforce_limit(request: Request, limits: Limits) -> None:
+    try:
+        wait_seconds = await retry_after(request.app.state.redis, limits)
     except RedisError as exc:
         raise HTTPException(503, "Rate limiter unavailable") from exc
     if wait_seconds:

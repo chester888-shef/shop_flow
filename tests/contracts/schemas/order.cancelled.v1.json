@@ -1,0 +1,27 @@
+{
+  "properties": {
+    "order_id": {
+      "exclusiveMinimum": 0,
+      "title": "Order Id",
+      "type": "integer"
+    },
+    "reason": {
+      "maxLength": 64,
+      "minLength": 1,
+      "title": "Reason",
+      "type": "string"
+    },
+    "user_id": {
+      "exclusiveMinimum": 0,
+      "title": "User Id",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "order_id",
+    "user_id",
+    "reason"
+  ],
+  "title": "OrderCancelledPayload",
+  "type": "object"
+}

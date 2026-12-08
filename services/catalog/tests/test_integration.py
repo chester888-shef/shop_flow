@@ -1,8 +1,8 @@
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.models import Product, Reservation, Stock, Warehouse
 from app.services import confirm_reservation, expire_one_reservation, reserve_stock
@@ -69,8 +69,10 @@ async def test_overdue_reservation_is_released_and_cannot_be_confirmed(sessions)
     await reserve(sessions, 1, (1, 2))
     async with sessions.begin() as session:
         reservation = await session.get_one(Reservation, 1)
-        assert timedelta(minutes=14) < reservation.expires_at - datetime.now(UTC) <= timedelta(minutes=15)
-        reservation.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        # Expiry is measured by the database clock, which may differ from this machine's.
+        database_now = await session.scalar(select(func.now()))
+        assert timedelta(minutes=14) < reservation.expires_at - database_now <= timedelta(minutes=15)
+        reservation.expires_at = database_now - timedelta(seconds=1)
 
     async def confirm():
         async with sessions.begin() as session:
@@ -87,3 +89,30 @@ async def test_overdue_reservation_is_released_and_cannot_be_confirmed(sessions)
     async with sessions() as session:
         row = (await session.scalars(select(Stock))).one()
         assert (row.on_hand, row.reserved) == (5, 0)
+
+
+async def test_public_catalog_shows_prices_and_free_stock(sessions):
+    import httpx
+
+    from app.db import get_session
+    from app.main import app
+
+    await seed(sessions, (1, 1, 5), (1, 2, 3), (2, 1, 1))
+    await reserve(sessions, 1, (1, 2))
+
+    async def session_override():
+        async with sessions() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = session_override
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://catalog") as client:
+            listed = (await client.get("/catalog/products")).json()
+            one = await client.get("/catalog/products/1")
+            missing = await client.get("/catalog/products/99")
+            page = (await client.get("/catalog/products", params={"after_id": 1})).json()
+    finally:
+        app.dependency_overrides.clear()
+    assert [(p["id"], p["price_minor"], p["available"]) for p in listed] == [(1, 100, 6), (2, 100, 1)]
+    assert one.json()["warehouses"] == [{"warehouse_id": 1, "available": 3}, {"warehouse_id": 2, "available": 3}]
+    assert missing.status_code == 404 and [p["id"] for p in page] == [2]

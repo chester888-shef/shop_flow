@@ -31,4 +31,5 @@ CONTRACTS: dict[str, type[BaseModel]] = {
     pay.PAYMENT_REFUNDED: pay.PaymentRefundedPayload,
     pay.PAYMENT_REFUND_REJECTED: pay.PaymentRefundRejectedPayload,
     order_events.ORDER_CONFIRMED: order_events.OrderConfirmedPayload,
+    order_events.ORDER_CANCELLED: order_events.OrderCancelledPayload,
 }

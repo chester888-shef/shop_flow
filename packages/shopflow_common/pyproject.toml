@@ -7,7 +7,7 @@ name = "shopflow-common"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "aio-pika",
+    "aio-pika>=9.4,<11",
     "pydantic>=2,<3",
     "sqlalchemy[asyncio]>=2,<3",
     "httpx>=0.28,<1",
@@ -18,4 +18,4 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-auth = ["fastapi", "httpx>=0.28,<1", "PyJWT[crypto]>=2.10,<3"]
+auth = ["fastapi>=0.115,<1", "httpx>=0.28,<1", "PyJWT[crypto]>=2.10,<3"]

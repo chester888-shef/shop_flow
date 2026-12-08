@@ -5,7 +5,7 @@ from collections.abc import Callable
 from uuid import UUID
 
 from aio_pika import AMQPException, DeliveryMode, Message, connect_robust
-from aio_pika.abc import AbstractExchange
+from aio_pika.abc import AbstractChannel
 from aio_pika.exceptions import ChannelInvalidStateError
 from opentelemetry.trace import SpanKind
 from sqlalchemy import Table, func, select
@@ -13,13 +13,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from shopflow_common.messaging import declare_topology, route
 from shopflow_common.telemetry import configure_tracing, current_trace_headers, message_span
 
 logger = logging.getLogger(__name__)
 
 
 async def publish_pending_once(
-    session: AsyncSession, exchange: AbstractExchange, outbox: Table,
+    session: AsyncSession, channel: AbstractChannel, outbox: Table,
     *, eligible: ColumnElement[bool] | None = None,
     duplicate_id: Callable[[UUID, str], UUID | None] | None = None,
 ) -> bool:
@@ -46,7 +47,8 @@ async def publish_pending_once(
             "payload": row["payload"],
         }
         destination = envelope["destination"]
-        routing_key = destination if destination.endswith(".dlq") else f"{destination}.commands"
+        exchange_name, routing_key = route(destination)
+        exchange = await channel.get_exchange(exchange_name, ensure=False)
         copy_id = duplicate_id(original_id, destination) if duplicate_id else None
         message_ids = (original_id, copy_id) if copy_id else (original_id,)
         for delivery_id in message_ids:
@@ -56,7 +58,7 @@ async def publish_pending_once(
                 f"rabbitmq.publish {row['message_type']}", row.get("trace_headers"),
                 kind=SpanKind.PRODUCER,
                 attributes={
-                    "messaging.system": "rabbitmq", "messaging.destination.name": routing_key,
+                    "messaging.system": "rabbitmq", "messaging.destination.name": f"{exchange_name}/{routing_key}",
                     "messaging.message.id": message_id, "shopflow.order_id": row["order_id"],
                 },
             ):
@@ -85,7 +87,7 @@ async def run_relay(
     sessions: async_sessionmaker[AsyncSession],
     outbox: Table,
     *,
-    declare_queues: tuple[str, ...] = (),
+    service: str,
     duplicate_id: Callable[[UUID, str], UUID | None] | None = None,
     eligible: ColumnElement[bool] | None = None,
 ) -> None:
@@ -95,14 +97,15 @@ async def run_relay(
         channel = await connection.channel(
             publisher_confirms=True, on_return_raises=True
         )
-        for queue in declare_queues:
-            await channel.declare_queue(queue, durable=True)
+        # Other services' exchanges and queues come from the broker definitions
+        # (infra/rabbitmq): this user may publish to them but not declare them.
+        await declare_topology(channel, service)
         while True:
             try:
                 await channel.ready()
                 async with sessions() as session:
                     if await publish_pending_once(
-                        session, channel.default_exchange, outbox, eligible=eligible, duplicate_id=duplicate_id,
+                        session, channel, outbox, eligible=eligible, duplicate_id=duplicate_id,
                     ):
                         continue
             except (AMQPException, ChannelInvalidStateError, OSError, TimeoutError, SQLAlchemyError):

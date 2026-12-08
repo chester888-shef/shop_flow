@@ -1,5 +1,8 @@
+import atexit
 import json
 import logging
+import signal
+import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from functools import lru_cache
@@ -47,6 +50,10 @@ def configure_tracing() -> bool:
     }))
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint, timeout=3)))
     trace.set_tracer_provider(provider)
+    # Spans are exported in batches: flush the last ones when the process stops,
+    # otherwise every restart or deploy cuts the end off the traces in progress.
+    atexit.register(provider.shutdown)
+    _exit_cleanly_on_sigterm()
 
     handler = logging.StreamHandler()
     handler.setFormatter(TraceLogFormatter())
@@ -56,6 +63,21 @@ def configure_tracing() -> bool:
         logger.handlers.clear()
         logger.propagate = True
     return True
+
+
+def _exit_cleanly_on_sigterm() -> None:
+    """Turn SIGTERM (docker stop) into a normal exit, so that atexit handlers run.
+
+    Uvicorn replaces this handler with its own graceful shutdown, which also exits normally.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return
+    if signal.getsignal(signal.SIGTERM) in (signal.SIG_DFL, None):
+        signal.signal(signal.SIGTERM, _raise_system_exit)
+
+
+def _raise_system_exit(_signum, _frame) -> None:
+    raise SystemExit(0)
 
 
 def instrument_http(app: "FastAPI") -> None:

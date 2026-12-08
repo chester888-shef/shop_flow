@@ -1,6 +1,6 @@
 import math
 from collections import Counter, defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from uuid import UUID
 
 from sqlalchemy import and_, func, select
@@ -9,6 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import InboxMessage, Reservation, ReservationItem, Stock, Warehouse
 from app.schemas import RequestedItem
+
+
+RESERVATION_TTL = timedelta(minutes=15)
 
 
 async def store_inbox_message(
@@ -79,7 +82,8 @@ async def reserve_stock(
         Reservation(
             order_id=order_id,
             status="ACTIVE",
-            expires_at=datetime.now(UTC) + timedelta(minutes=15),
+            # Database time, like the expiry check: app and DB clocks may differ.
+            expires_at=func.now() + RESERVATION_TTL,
         )
     )
     await session.flush()
@@ -107,7 +111,7 @@ async def confirm_reservation(session: AsyncSession, *, order_id: int) -> bool:
         return False
     if reservation.status == "CONFIRMED":
         return True
-    if reservation.status != "ACTIVE" or reservation.expires_at <= datetime.now(UTC):
+    if reservation.status != "ACTIVE" or reservation.expires_at <= await session.scalar(select(func.now())):
         return False
 
     stock_rows = await _load_locked_reservation_stock(session, order_id)
