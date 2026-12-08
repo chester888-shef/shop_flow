@@ -9,11 +9,15 @@ from app.inbox_retry import policy
 from app.models import OutboxMessage
 
 
+# Every destination of this Outbox, including its own replay requests.
+QUEUES = ("catalog.commands", "payments.commands", "notifications.commands", "orders.commands")
+
+
 async def main() -> None:
     logging.basicConfig(level=logging.INFO)
     await run_relay(
         environ["ORDERS_AMQP_URL"], session_factory(), OutboxMessage.__table__,
-        declare_queues=(policy.dlq_queue,),
+        declare_queues=(policy.dlq_queue, *QUEUES),
     )
 
 

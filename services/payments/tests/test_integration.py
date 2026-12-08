@@ -7,9 +7,13 @@ from sqlalchemy import func, select
 
 from app.enums import PaymentOperationKind as Kind
 from app.enums import PaymentOperationStatus as Status
-from app.models import OutboxMessage, PaymentOperation
+from app.models import InboxMessage, OutboxMessage, PaymentOperation
 from app.schemas import AuthorizePaymentPayload
-from app.services import authorize_payment, capture_payment, refund_payment
+from app.schemas import PaymentSubmission
+from app.services import (
+    PaymentRequestConflict, authorize_payment, capture_payment, refund_payment, submit_payment,
+)
+from app.worker import process_pending_authorization, process_pending_capture
 from service_db import truncate
 
 pytestmark = pytest.mark.integration
@@ -57,3 +61,44 @@ async def test_concurrent_refunds_never_exceed_the_capture(sessions):
 
     await asyncio.gather(refund(3), refund(4))
     assert await total(sessions, Kind.REFUND) == 60
+
+
+def submission(order_id=7):
+    return PaymentSubmission(order_id=order_id, operation_id=uuid4(), amount_minor=100)
+
+
+async def submit(sessions, action, body):
+    async with sessions() as session:
+        return await submit_payment(session, "orders", str(body.operation_id), action, body)
+
+
+@pytest.mark.parametrize("action", ["authorize", "capture", "void"])
+async def test_second_command_of_a_kind_is_rejected_even_when_concurrent(sessions, action):
+    results = await asyncio.gather(
+        submit(sessions, action, submission()), submit(sessions, action, submission()),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(r, PaymentRequestConflict) for r in results) == 1
+    async with sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(InboxMessage)) == 1
+
+
+async def test_provider_500_on_capture_is_retried_until_it_succeeds(sessions, monkeypatch):
+    await submit(sessions, "authorize", submission())
+    async with sessions() as session:
+        await process_pending_authorization(session)
+    await submit(sessions, "capture", submission())
+
+    monkeypatch.setenv("PAYMENTS_OPERATION_500_PERCENT", "100")
+    async with sessions() as session:
+        await process_pending_capture(session)
+    assert await total(sessions, Kind.CAPTURE) == 0
+    async with sessions.begin() as session:
+        command = await session.scalar(select(InboxMessage).where(InboxMessage.message_type == "payments.capture.v1"))
+        assert (command.failed_attempts, command.last_error) == (1, "ProviderError")
+        command.next_attempt_at = None  # skip the backoff pause
+
+    monkeypatch.setenv("PAYMENTS_OPERATION_500_PERCENT", "0")
+    async with sessions() as session:
+        assert await process_pending_capture(session)
+    assert await total(sessions, Kind.CAPTURE) == 100

@@ -223,7 +223,7 @@ bash tests/smoke.sh
 | `services/*/tests/test_unit.py` | Доменна логіка кожного сервісу |
 | `services/*/tests/test_integration.py` | Справжні PostgreSQL і RabbitMQ: 200/50, гонка expiry, refresh reuse, Idempotency-Key, refund, дублі |
 | `tests/contracts/` | Сумісність подій зі збереженими JSON Schema |
-| `tests/e2e/` | Happy path, 500 authorize, `kill` Orders, рестарт брокера, дубль callback, 200/50, пізній успіх |
+| `tests/e2e/` | Happy path, 500 authorize, `kill` Orders, рестарт брокера, дубль callback, 200/50, пізній успіх, 500 на capture |
 
 Новий тип повідомлення додай у `shopflow_common/contracts.py` і збережи схему командою `python tests/contracts/update_schemas.py`. Наявні схеми не перезаписуються: несумісна зміна вимагає нової версії `.vN`.
 
@@ -242,7 +242,7 @@ Gateway повертає `X-Trace-Id` у відповіді на `POST /orders`.
 
 Внутрішній сервіс приймає `POST /payments/authorize`, `/payments/capture`, `/payments/void` та `/payments/refund` із сервісним токеном Orders зі scope `payments:write` та заголовком `Idempotency-Key`. Тіло містить `order_id`, `operation_id` (UUID) та `amount_minor`. Для другого й наступних часткових refund передай також `sequence` (4, 5, …). Перша команда refund має номер 3.
 
-Відповідь `202` із `order_id` та `operation_id` означає, що команда збережена в Payments Inbox. Воркер застосовує фінансову операцію та створює подію результату. Повтор ключа тим самим клієнтом повертає збережену відповідь. Зміна команди під тим самим ключем повертає `422`. Поточний результат можна прочитати через `GET /payments/{order_id}` із правом `payments:read`.
+Відповідь `202` із `order_id` та `operation_id` означає, що команда збережена в Payments Inbox. Воркер застосовує фінансову операцію та створює подію результату. Повтор ключа тим самим клієнтом повертає збережену відповідь. Другий authorize, capture чи void того самого замовлення з іншим `operation_id` отримує `422`. Зміна команди під тим самим ключем повертає `422`. Поточний результат можна прочитати через `GET /payments/{order_id}` із правом `payments:read`.
 
 Для сценарію пізнього capture задай `PAYMENTS_CAPTURE_TIMEOUT_PERCENT` від 0 до 100 і пересоздай `payments-worker` через `docker compose up -d payments-worker`. За замовчуванням значення 0. Для вибраних успішних списань Payments зберігає подію в Outbox з часом публікації через 40 секунд. Це перевищує 30-секундний дедлайн Orders. Інші готові повідомлення relay може доставити раніше. Час публікації зберігається в БД разом із фінансовим результатом.
 
@@ -251,6 +251,8 @@ Gateway повертає `X-Trace-Id` у відповіді на `POST /orders`.
 `PAYMENTS_AUTHORIZE_TIMEOUT_PERCENT` так само затримує на 40 секунд відповідь authorize. Orders звільняє резерв, а після пізнього успіху робить void. Застосуй через `docker compose up -d payments-worker`.
 
 Для помилки під час авторизації задай `PAYMENTS_AUTHORIZE_500_PERCENT` від 0 до 100 (типово 0) і застосуй налаштування командою `docker compose up -d payments payments-consumer`. У цьому сценарії мок гарантовано відмовляє **до** блокування коштів. Під час першого прийняття команди Payments зберігає це рішення в Inbox. HTTP-клієнт отримує `500` з причиною `authorization_provider_error`. Повтор ключа повертає збережену помилку. Воркер записує FAILED і `payment.authorization_failed.v1` в одній транзакції. Для команд, прийнятих через RabbitMQ, результат доступний через ту саму подію. Orders звільняє резерв і записує причину скасування в історію Saga.
+
+`PAYMENTS_OPERATION_500_PERCENT` задає частку спроб capture, void і refund, які мок завершує помилкою 500 до виконання операції. Воркер повторює їх із backoff, після п'яти невдач команда потрапляє в DLQ Payments. Якщо capture не пройшов за 30 с, Orders відкочує замовлення. Застосуй через `docker compose up -d payments-worker`.
 
 Затримку відповідей Payments можна налаштувати так:
 

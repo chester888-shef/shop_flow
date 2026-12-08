@@ -39,6 +39,8 @@
 
 **Повідомлення.** Inbox має `message_id` первинним ключем. Зміна стану і `processed_at` комітяться разом.
 
+**Одна команда на замовлення.** Унікальний частковий індекс Inbox не приймає другий authorize, capture чи void з новим `operation_id`: HTTP відповідає 422. Refund може повторюватись, його обмежує сума capture.
+
 **Бізнес-операції.** Payments додатково перевіряє `operation_id` та наявність успішного capture/void під блокуванням авторизації, тому дубль callback з новим `message_id` не списує двічі. Сума refund обмежена під блокуванням capture.
 
 **Компроміси.** Exactly-once доставки немає: relay може опублікувати двічі, ефект один раз. Ключі та Inbox не очищаються, для продакшену потрібен TTL.
@@ -67,7 +69,7 @@
 
 ## 8. Мок payments і chaos mode
 
-Команди saga йдуть через RabbitMQ, HTTP `POST /payments/*` дає той самий прийом команди з `Idempotency-Key`. Налаштування: латентність p50/p99, `% 500` на authorize, `% таймаутів` на authorize та capture (відповідь затримується на 40 с), `% дублів` callbacks. `500` моделюється для authorize, відмову capture задає `PAYMENTS_MOCK_DECLINE_CAPTURE`.
+Команди saga йдуть через RabbitMQ, HTTP `POST /payments/*` дає той самий прийом команди з `Idempotency-Key`. Налаштування: латентність p50/p99, `% 500` на authorize, `% таймаутів` на authorize та capture (відповідь затримується на 40 с), `% дублів` callbacks. `500` на authorize (`PAYMENTS_AUTHORIZE_500_PERCENT`) є остаточною відмовою: HTTP повертає 500, saga скасовує замовлення. `500` на capture, void і refund (`PAYMENTS_OPERATION_500_PERCENT`) є тимчасовим: воркер повторює команду з backoff і після п'яти спроб кладе в DLQ. Для компенсацій це важливо, бо гроші не можна «забути» після однієї помилки. HTTP-прийом цих команд асинхронний і відповідає 202. Остаточну відмову capture задає `PAYMENTS_MOCK_DECLINE_CAPTURE`.
 
 ## 9. Один PostgreSQL з окремими БД
 

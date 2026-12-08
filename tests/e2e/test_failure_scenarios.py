@@ -199,6 +199,22 @@ def test_late_authorization_success_after_timeout_is_voided(stack, chaos):
                      f"WHERE order_id={order_id} AND kind='VOID' AND status='SUCCEEDED'") == "1"
 
 
+def test_capture_500_until_the_deadline_rolls_the_order_back(stack, chaos):
+    chaos("payments-worker", PAYMENTS_OPERATION_500_PERCENT="100")
+    product = stack.product(3)
+    order_id = stack.order(product)
+    stack.await_value("orders", f"SELECT step FROM order_sagas WHERE order_id={order_id}",
+                      "AWAITING_CAPTURE_COMPENSATION", timeout=90)
+    chaos("payments-worker", PAYMENTS_OPERATION_500_PERCENT="0")
+    # The compensation command may have exhausted its retries; replay it as the runbook says.
+    dead = stack.sql("payments", f"SELECT message_id FROM inbox WHERE order_id={order_id} "
+                     "AND message_type='payments.compensate_capture.v1' AND dead_lettered_at IS NOT NULL")
+    if dead:
+        stack.compose("exec", "-T", "payments", "python", "-m", "app.dlq", "replay", dead)
+    stack.status(order_id, "CANCELLED", timeout=90)
+    assert stack.stock(product) == "3/0" and stack.captures(order_id) == "0"
+
+
 def test_200_parallel_orders_for_50_units(stack):
     # A 2 GB Docker VM cannot hold the whole stack under load: drop what this test
     # does not use and restart Jaeger, which keeps earlier traces in memory.

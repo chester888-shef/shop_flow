@@ -35,6 +35,19 @@ from app.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class ProviderError(Exception):
+    """The mock provider answered 500 before doing anything."""
+
+
+def _call_provider() -> None:
+    """Fail this attempt with the configured probability; Inbox retries it with backoff."""
+    percent = int(environ.get("PAYMENTS_OPERATION_500_PERCENT", "0"))
+    if not 0 <= percent <= 100:
+        raise ValueError("PAYMENTS_OPERATION_500_PERCENT must be between 0 and 100")
+    if random() * 100 < percent:
+        raise ProviderError
 PaymentCommand = TypeVar(
     "PaymentCommand", CapturePaymentPayload, CompensateCapturePayload, VoidPaymentPayload
 )
@@ -131,6 +144,7 @@ async def process_pending_refund(session: AsyncSession) -> bool:
             if payload.order_id != message.order_id:
                 raise ValueError("Payload order_id must match the Inbox message")
 
+            _call_provider()
             await refund_payment(session, payload, sequence=message.sequence)
     return True
 
@@ -193,6 +207,7 @@ async def _process_authorized_operation(
             if authorization is None:
                 raise ValueError("Payment operation requires a successful authorization")
 
+            _call_provider()
             await apply_operation(session, payload, authorization)
     return True
 

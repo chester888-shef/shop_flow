@@ -1,16 +1,18 @@
 import asyncio
 import json
+from contextlib import suppress
 from uuid import uuid4
 
 import pytest
 from aio_pika import Message, connect
 from shopflow_common.inbox import browse_rejected
 from shopflow_common.messaging import deliver
-from shopflow_common.relay import publish_pending_once
+from shopflow_common.relay import publish_pending_once, run_relay
 from sqlalchemy import func, select
 from testcontainers.community.rabbitmq import RabbitMqContainer
 
 from app import consumer
+from app.relay import QUEUES
 from app.models import InboxMessage, Order, OrderSaga, OutboxMessage
 from app.schemas import OrderCreate
 from app.services import IdempotencyConflict, create_order
@@ -94,3 +96,29 @@ async def test_unreadable_message_is_parked_after_five_attempts_and_can_be_reque
         assert again.body == b"not json"
         await again.ack()
     assert await browse_rejected(amqp_url, "orders") == []
+
+
+async def test_relay_does_not_stall_when_a_consumer_never_started(sessions, amqp_url):
+    connection = await connect(amqp_url)
+    async with connection:
+        channel = await connection.channel()
+        for name in QUEUES:
+            await channel.queue_delete(name)
+    async with sessions.begin() as session:
+        session.add(Order(id=50, user_id=1, status="CONFIRMED"))
+        await session.flush()
+        session.add(OutboxMessage(message_id=uuid4(), order_id=50, destination="notifications",
+                                  message_type="order.confirmed.v1", sequence=1, payload={}))
+    relay = asyncio.create_task(run_relay(amqp_url, sessions, OutboxMessage.__table__, declare_queues=QUEUES))
+    try:
+        async with asyncio.timeout(10):
+            while True:
+                async with sessions() as session:
+                    if await session.scalar(select(OutboxMessage.published_at)):
+                        break
+                await asyncio.sleep(0.1)
+    finally:
+        relay.cancel()
+        # Wait for the relay to close its broker connection before the container goes away.
+        with suppress(asyncio.CancelledError):
+            await relay

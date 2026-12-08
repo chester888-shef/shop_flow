@@ -74,10 +74,12 @@ async def _insert_command(session: AsyncSession, envelope: MessageEnvelope, data
     }
     inserted = await session.scalar(
         insert(InboxMessage).values(message_id=envelope.message_id, authorization_error=failed, **fields)
-        .on_conflict_do_nothing(index_elements=["message_id"]).returning(InboxMessage.message_id)
+        .on_conflict_do_nothing().returning(InboxMessage.message_id)
     )
     if inserted is None:
-        previous = await session.get_one(InboxMessage, envelope.message_id)
+        previous = await session.get(InboxMessage, envelope.message_id)
+        if previous is None:
+            raise PaymentRequestConflict("This order already has a command of this kind")
         if any(getattr(previous, key) != value for key, value in fields.items()):
             raise PaymentRequestConflict("Operation ID was reused with different payment data")
         return previous.authorization_error

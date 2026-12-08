@@ -41,6 +41,15 @@ class PaymentOperation(Base):
 class InboxMessage(InboxFields, Base):
     __tablename__ = "inbox"
     authorization_error: Mapped[bool] = mapped_column(server_default=text("false"))
+    # Refunds can be partial and repeated; the other commands exist once per order.
+    __table_args__ = (
+        Index(
+            "inbox_single_command", "order_id", "message_type", unique=True,
+            postgresql_where=text(
+                "message_type IN ('payments.authorize.v1', 'payments.capture.v1', 'payments.void.v1')"
+            ),
+        ),
+    )
 
 
 class OutboxMessage(OutboxFields, Base):
