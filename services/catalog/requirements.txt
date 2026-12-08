@@ -1,0 +1,7 @@
+alembic
+asyncpg
+fastapi
+pydantic>=2,<3
+sqlalchemy[asyncio]>=2,<3
+uvicorn
+aio-pika

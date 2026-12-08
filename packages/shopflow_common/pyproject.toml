@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shopflow-common"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "aio-pika",
+    "pydantic>=2,<3",
+    "sqlalchemy[asyncio]>=2,<3",
+]

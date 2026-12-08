@@ -1,4 +1,7 @@
-from pydantic import BaseModel, Field
+from typing import Self
+
+from pydantic import BaseModel, Field, model_validator
+from shopflow_common.messaging import MessageEnvelope
 
 
 class OrderItemCreate(BaseModel):
@@ -14,3 +17,11 @@ class OrderCreate(BaseModel):
 
 class OrderAccepted(BaseModel):
     order_id: int
+
+
+class OrderResultEnvelope(MessageEnvelope):
+    @model_validator(mode="after")
+    def validate_payload_order_id(self) -> Self:
+        if self.payload.get("order_id") != self.order_id:
+            raise ValueError("Payload order_id must match the envelope")
+        return self

@@ -39,12 +39,18 @@ async def create_order(
         await session.flush()
 
         step = "AWAITING_RESERVATION"
+        operation_id = uuid4()
         session.add(
-            OrderSaga(order_id=order.id, step=step, history=[{"step": step}])
+            OrderSaga(
+                order_id=order.id,
+                step=step,
+                history=[{"step": step}],
+                expected_operation_id=operation_id,
+            )
         )
         session.add(
             OutboxMessage(
-                message_id=uuid4(),
+                message_id=operation_id,
                 order_id=order.id,
                 destination="catalog",
                 message_type="catalog.reserve_stock.v1",
