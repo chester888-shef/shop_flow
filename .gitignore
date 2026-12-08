@@ -4,6 +4,10 @@ __pycache__/
 .venv/
 venv/
 
+# Build output
+build/
+*.egg-info/
+
 # Test caches and coverage
 .pytest_cache/
 .coverage

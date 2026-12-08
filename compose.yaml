@@ -1,0 +1,311 @@
+name: shopflow
+
+x-runtime: &runtime
+  init: true
+  restart: unless-stopped
+
+x-http: &http
+  healthcheck:
+    test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=3).close()"]
+    interval: 5s
+    timeout: 4s
+    retries: 10
+
+x-db-ready: &db-ready
+  postgres:
+    condition: service_healthy
+
+x-rabbit-ready: &rabbit-ready
+  rabbitmq:
+    condition: service_healthy
+
+x-trace-environment: &trace-environment
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-http://jaeger:4318/v1/traces}
+
+x-orders: &orders-image
+  image: ${COMPOSE_PROJECT_NAME:-shopflow}-orders:local
+  build:
+    context: .
+    args: {SERVICE: orders}
+  environment:
+    <<: *trace-environment
+    OTEL_SERVICE_NAME: shopflow-orders
+    ORDERS_DATABASE_URL: postgresql+asyncpg://shopflow_orders:orders_local@postgres/orders
+    ORDERS_AMQP_URL: amqp://shopflow:shopflow_local@rabbitmq/
+    AUTH_JWKS_URL: http://identity:8000/.well-known/jwks.json
+
+x-catalog: &catalog-image
+  image: ${COMPOSE_PROJECT_NAME:-shopflow}-catalog:local
+  build:
+    context: .
+    args: {SERVICE: catalog}
+  environment:
+    <<: *trace-environment
+    OTEL_SERVICE_NAME: shopflow-catalog
+    CATALOG_DATABASE_URL: postgresql+asyncpg://shopflow_catalog:catalog_local@postgres/catalog
+    CATALOG_AMQP_URL: amqp://shopflow:shopflow_local@rabbitmq/
+    AUTH_JWKS_URL: http://identity:8000/.well-known/jwks.json
+
+x-payments: &payments-image
+  image: ${COMPOSE_PROJECT_NAME:-shopflow}-payments:local
+  build:
+    context: .
+    args: {SERVICE: payments}
+  environment:
+    <<: *trace-environment
+    OTEL_SERVICE_NAME: shopflow-payments
+    PAYMENTS_DATABASE_URL: postgresql+asyncpg://shopflow_payments:payments_local@postgres/payments
+    PAYMENTS_AMQP_URL: amqp://shopflow:shopflow_local@rabbitmq/
+    AUTH_JWKS_URL: http://identity:8000/.well-known/jwks.json
+    PAYMENTS_MOCK_DECLINE_AUTHORIZATION: ${PAYMENTS_MOCK_DECLINE_AUTHORIZATION:-0}
+    PAYMENTS_LATENCY_P50_MS: ${PAYMENTS_LATENCY_P50_MS:-0}
+    PAYMENTS_LATENCY_P99_MS: ${PAYMENTS_LATENCY_P99_MS:-0}
+    PAYMENTS_AUTHORIZE_500_PERCENT: ${PAYMENTS_AUTHORIZE_500_PERCENT:-0}
+    PAYMENTS_DUPLICATE_CALLBACK_PERCENT: ${PAYMENTS_DUPLICATE_CALLBACK_PERCENT:-0}
+    PAYMENTS_CAPTURE_TIMEOUT_PERCENT: ${PAYMENTS_CAPTURE_TIMEOUT_PERCENT:-0}
+    PAYMENTS_AUTHORIZE_TIMEOUT_PERCENT: ${PAYMENTS_AUTHORIZE_TIMEOUT_PERCENT:-0}
+    PAYMENTS_MOCK_DECLINE_CAPTURE: ${PAYMENTS_MOCK_DECLINE_CAPTURE:-0}
+
+x-notifications: &notifications-image
+  image: ${COMPOSE_PROJECT_NAME:-shopflow}-notifications:local
+  build:
+    context: .
+    args: {SERVICE: notifications}
+  environment:
+    <<: *trace-environment
+    OTEL_SERVICE_NAME: shopflow-notifications
+    NOTIFICATIONS_DATABASE_URL: postgresql+asyncpg://shopflow_notifications:notifications_local@postgres/notifications
+    NOTIFICATIONS_AMQP_URL: amqp://shopflow:shopflow_local@rabbitmq/
+
+x-identity: &identity-image
+  image: ${COMPOSE_PROJECT_NAME:-shopflow}-identity:local
+  build:
+    context: .
+    args: {SERVICE: identity}
+  environment:
+    <<: *trace-environment
+    OTEL_SERVICE_NAME: shopflow-identity
+    IDENTITY_DATABASE_URL: postgresql+asyncpg://shopflow_identity:identity_local@postgres/identity
+    IDENTITY_SIGNING_SECRET: ${IDENTITY_SIGNING_SECRET:-shopflow-local-signing-secret-0123456789}
+    IDENTITY_GATEWAY_CLIENT_SECRET: ${IDENTITY_GATEWAY_CLIENT_SECRET:-shopflow-gateway-local}
+    IDENTITY_ORDERS_CLIENT_SECRET: ${IDENTITY_ORDERS_CLIENT_SECRET:-shopflow-orders-local}
+    IDENTITY_NOTIFICATIONS_CLIENT_SECRET: ${IDENTITY_NOTIFICATIONS_CLIENT_SECRET:-shopflow-notifications-local}
+
+x-orders-runtime: &orders-runtime
+  <<: [*orders-image, *runtime]
+  depends_on:
+    <<: *rabbit-ready
+    orders-migrate:
+      condition: service_completed_successfully
+
+x-catalog-runtime: &catalog-runtime
+  <<: [*catalog-image, *runtime]
+  depends_on:
+    <<: *rabbit-ready
+    catalog-migrate:
+      condition: service_completed_successfully
+
+x-payments-runtime: &payments-runtime
+  <<: [*payments-image, *runtime]
+  depends_on:
+    <<: *rabbit-ready
+    payments-migrate:
+      condition: service_completed_successfully
+
+x-notifications-runtime: &notifications-runtime
+  <<: [*notifications-image, *runtime]
+  depends_on:
+    <<: *rabbit-ready
+    notifications-migrate:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    <<: *runtime
+    image: postgres:16
+    environment:
+      POSTGRES_USER: shopflow_admin
+      POSTGRES_PASSWORD: shopflow_admin_local
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-shopflow.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, shopflow_admin, -d, postgres]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    <<: *runtime
+    image: rabbitmq:4-management
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: shopflow
+      RABBITMQ_DEFAULT_PASS: shopflow_local
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:${RABBITMQ_UI_PORT:-15672}:15672"
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, check_port_connectivity]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    <<: *runtime
+    image: redis:7-alpine
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  jaeger:
+    <<: *runtime
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.23.0
+    ports:
+      - "127.0.0.1:${JAEGER_UI_PORT:-16686}:16686"
+
+  prometheus:
+    <<: *runtime
+    image: prom/prometheus:v3.16.0
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - prometheus-data:/prometheus
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  identity-db-init:
+    image: postgres:16
+    environment:
+      PGPASSWORD: shopflow_admin_local
+    volumes:
+      - ./infra/postgres/identity.sql:/identity.sql:ro
+    command: [psql, -h, postgres, -U, shopflow_admin, -d, postgres, -v, ON_ERROR_STOP=1, -f, /identity.sql]
+    depends_on: *db-ready
+
+  identity-migrate:
+    <<: *identity-image
+    command: [alembic, upgrade, head]
+    depends_on:
+      identity-db-init:
+        condition: service_completed_successfully
+
+  identity:
+    <<: [*identity-image, *runtime, *http]
+    depends_on:
+      identity-migrate:
+        condition: service_completed_successfully
+
+  gateway:
+    <<: [*runtime, *http]
+    image: ${COMPOSE_PROJECT_NAME:-shopflow}-gateway:local
+    build:
+      context: .
+      args: {SERVICE: gateway}
+    environment:
+      <<: *trace-environment
+      OTEL_SERVICE_NAME: shopflow-gateway
+      AUTH_JWKS_URL: http://identity:8000/.well-known/jwks.json
+      IDENTITY_URL: http://identity:8000
+      IDENTITY_GATEWAY_CLIENT_SECRET: ${IDENTITY_GATEWAY_CLIENT_SECRET:-shopflow-gateway-local}
+      ORDERS_URL: http://orders:8000
+      CATALOG_URL: http://catalog:8000
+      PAYMENTS_URL: http://payments:8000
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
+    depends_on:
+      identity:
+        condition: service_healthy
+      orders:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  orders-migrate:
+    <<: *orders-image
+    command: [alembic, upgrade, head]
+    depends_on: *db-ready
+
+  orders:
+    <<: [*orders-runtime, *http]
+
+  orders-consumer:
+    <<: *orders-runtime
+    command: [python, -m, app.consumer]
+
+  orders-worker:
+    <<: *orders-runtime
+    command: [python, -m, app.worker]
+
+  orders-relay:
+    <<: *orders-runtime
+    command: [python, -m, app.relay]
+
+  catalog-migrate:
+    <<: *catalog-image
+    command: [alembic, upgrade, head]
+    depends_on: *db-ready
+
+  catalog:
+    <<: [*catalog-runtime, *http]
+
+  catalog-consumer:
+    <<: *catalog-runtime
+    command: [python, -m, app.consumer]
+
+  catalog-worker:
+    <<: *catalog-runtime
+    command: [python, -m, app.worker]
+
+  catalog-relay:
+    <<: *catalog-runtime
+    command: [python, -m, app.relay]
+
+  payments-migrate:
+    <<: *payments-image
+    command: [alembic, upgrade, head]
+    depends_on: *db-ready
+
+  payments:
+    <<: [*payments-runtime, *http]
+
+  payments-consumer:
+    <<: *payments-runtime
+    command: [python, -m, app.consumer]
+
+  payments-worker:
+    <<: *payments-runtime
+    command: [python, -m, app.worker]
+
+  payments-relay:
+    <<: *payments-runtime
+    command: [python, -m, app.relay]
+
+  notifications-migrate:
+    <<: *notifications-image
+    command: [alembic, upgrade, head]
+    depends_on: *db-ready
+
+  notifications:
+    <<: [*notifications-runtime, *http]
+
+  notifications-consumer:
+    <<: *notifications-runtime
+    command: [python, -m, app.consumer]
+
+  notifications-worker:
+    <<: *notifications-runtime
+    command: [python, -m, app.worker]
+
+  notifications-relay:
+    <<: *notifications-runtime
+    command: [python, -m, app.relay]
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
+  prometheus-data:

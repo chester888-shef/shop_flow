@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: shopflow
+    static_configs:
+      - targets: [orders:8000, catalog:8000, payments:8000, notifications:8000]
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: '([^:]+):.*'
+        target_label: service
