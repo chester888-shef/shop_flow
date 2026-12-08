@@ -1,18 +1,27 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
+from uuid import UUID
 
 from aio_pika import AMQPException, DeliveryMode, Message, connect_robust
 from aio_pika.abc import AbstractExchange
+from aio_pika.exceptions import ChannelInvalidStateError
+from opentelemetry.trace import SpanKind
 from sqlalchemy import Table, func, select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from shopflow_common.telemetry import configure_tracing, current_trace_headers, message_span
 
 logger = logging.getLogger(__name__)
 
 
 async def publish_pending_once(
-    session: AsyncSession, exchange: AbstractExchange, outbox: Table
+    session: AsyncSession, exchange: AbstractExchange, outbox: Table,
+    *, eligible: ColumnElement[bool] | None = None,
+    duplicate_id: Callable[[UUID, str], UUID | None] | None = None,
 ) -> bool:
     async with session.begin():
         statement = (
@@ -22,30 +31,47 @@ async def publish_pending_once(
             .limit(1)
             .with_for_update()
         )
+        if eligible is not None:
+            statement = statement.where(eligible)
         row = (await session.execute(statement)).mappings().one_or_none()
         if row is None:
             return False
 
-        message_id = str(row["message_id"])
+        original_id = row["message_id"]
         envelope = {
-            "message_id": message_id,
             "order_id": row["order_id"],
             "destination": row["destination"],
             "message_type": row["message_type"],
             "sequence": row["sequence"],
             "payload": row["payload"],
         }
-        await exchange.publish(
-            Message(
-                body=json.dumps(envelope).encode(),
-                content_type="application/json",
-                delivery_mode=DeliveryMode.PERSISTENT,
-                message_id=message_id,
-            ),
-            routing_key=f"{envelope['destination']}.commands",
-            mandatory=True,
-            timeout=5,
-        )
+        destination = envelope["destination"]
+        routing_key = destination if destination.endswith(".dlq") else f"{destination}.commands"
+        copy_id = duplicate_id(original_id, destination) if duplicate_id else None
+        message_ids = (original_id, copy_id) if copy_id else (original_id,)
+        for delivery_id in message_ids:
+            message_id = str(delivery_id)
+            envelope["message_id"] = message_id
+            with message_span(
+                f"rabbitmq.publish {row['message_type']}", row.get("trace_headers"),
+                kind=SpanKind.PRODUCER,
+                attributes={
+                    "messaging.system": "rabbitmq", "messaging.destination.name": routing_key,
+                    "messaging.message.id": message_id, "shopflow.order_id": row["order_id"],
+                },
+            ):
+                await exchange.publish(
+                    Message(
+                        body=json.dumps(envelope).encode(),
+                        content_type="application/json",
+                        delivery_mode=DeliveryMode.PERSISTENT,
+                        message_id=message_id,
+                        headers=current_trace_headers(),
+                    ),
+                    routing_key=routing_key,
+                    mandatory=True,
+                    timeout=5,
+                )
         await session.execute(
             outbox.update()
             .where(outbox.c.message_id == row["message_id"])
@@ -55,19 +81,31 @@ async def publish_pending_once(
 
 
 async def run_relay(
-    amqp_url: str, sessions: async_sessionmaker[AsyncSession], outbox: Table
+    amqp_url: str,
+    sessions: async_sessionmaker[AsyncSession],
+    outbox: Table,
+    *,
+    declare_queues: tuple[str, ...] = (),
+    duplicate_id: Callable[[UUID, str], UUID | None] | None = None,
+    eligible: ColumnElement[bool] | None = None,
 ) -> None:
+    configure_tracing()
     connection = await connect_robust(amqp_url, fail_fast=False)
     async with connection:
         channel = await connection.channel(
             publisher_confirms=True, on_return_raises=True
         )
+        for queue in declare_queues:
+            await channel.declare_queue(queue, durable=True)
         while True:
             try:
+                await channel.ready()
                 async with sessions() as session:
-                    if await publish_pending_once(session, channel.default_exchange, outbox):
+                    if await publish_pending_once(
+                        session, channel.default_exchange, outbox, eligible=eligible, duplicate_id=duplicate_id,
+                    ):
                         continue
-            except (AMQPException, OSError, TimeoutError, SQLAlchemyError):
+            except (AMQPException, ChannelInvalidStateError, OSError, TimeoutError, SQLAlchemyError):
                 logger.exception("Outbox publication failed; will retry")
                 await asyncio.sleep(1)
                 continue

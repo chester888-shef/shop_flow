@@ -1,7 +1,8 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, func
+from shopflow_common.inbox import InboxFields, OutboxFields
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, Index, String, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -37,15 +38,26 @@ class PaymentOperation(Base):
     )
 
 
-class InboxMessage(Base):
+class InboxMessage(InboxFields, Base):
     __tablename__ = "inbox"
+    authorization_error: Mapped[bool] = mapped_column(server_default=text("false"))
 
-    message_id: Mapped[UUID] = mapped_column(primary_key=True)
-    order_id: Mapped[int]
-    message_type: Mapped[str]
-    sequence: Mapped[int]
-    payload: Mapped[dict] = mapped_column(JSONB)
-    received_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
+
+class OutboxMessage(OutboxFields, Base):
+    __tablename__ = "outbox"
+    publish_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        Index(
+            "outbox_stream_sequence", "destination", "order_id", "sequence", unique=True,
+            postgresql_where=text("destination = 'orders'"),
+        ),
     )
-    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PaymentRequest(Base):
+    __tablename__ = "payment_requests"
+
+    client_id: Mapped[str] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    command: Mapped[dict] = mapped_column(JSONB)
+    response: Mapped[dict] = mapped_column(JSONB)

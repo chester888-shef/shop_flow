@@ -1,53 +1,32 @@
 from datetime import datetime
-from uuid import UUID
 
+from shopflow_common.inbox import InboxFields, OutboxFields
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
-    UniqueConstraint,
-    func,
+    Index,
+    text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
 
 
-class InboxMessage(Base):
+class InboxMessage(InboxFields, Base):
     __tablename__ = "inbox"
 
-    message_id: Mapped[UUID] = mapped_column(primary_key=True)
-    order_id: Mapped[int] 
-    message_type: Mapped[str]
-    sequence: Mapped[int]
-    payload: Mapped[dict] = mapped_column(JSONB)
-    received_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
-    )
-    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-
-class OutboxMessage(Base):
+class OutboxMessage(OutboxFields, Base):
     __tablename__ = "outbox"
     __table_args__ = (
-        UniqueConstraint(
-            "destination", "order_id", "sequence", name="outbox_stream_sequence"
+        Index(
+            "outbox_stream_sequence", "destination", "order_id", "sequence", unique=True,
+            postgresql_where=text("destination = 'orders'"),
         ),
     )
-
-    message_id: Mapped[UUID] = mapped_column(primary_key=True)
-    order_id: Mapped[int]
-    destination: Mapped[str]
-    message_type: Mapped[str]
-    sequence: Mapped[int]
-    payload: Mapped[dict] = mapped_column(JSONB)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
-    )
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Product(Base):
@@ -92,6 +71,10 @@ class Stock(Base):
 
 class Reservation(Base):
     __tablename__ = "reservation"
+    __table_args__ = (
+        Index("ix_reservation_active_expiry", "expires_at", "order_id",
+              postgresql_where=text("status = 'ACTIVE'")),
+    )
 
     order_id: Mapped[int] = mapped_column(primary_key=True)
     status: Mapped[str]

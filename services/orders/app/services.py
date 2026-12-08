@@ -2,6 +2,7 @@ import hashlib
 import json
 from uuid import uuid4
 
+from shopflow_common.commands import RESERVE_STOCK, ReserveStockPayload
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,9 +54,9 @@ async def create_order(
                 message_id=operation_id,
                 order_id=order.id,
                 destination="catalog",
-                message_type="catalog.reserve_stock.v1",
+                message_type=RESERVE_STOCK,
                 sequence=1,
-                payload={"order_id": order.id, **payload},
+                payload=ReserveStockPayload(order_id=order.id, **payload).model_dump(mode="json"),
             )
         )
         response = OrderAccepted(order_id=order.id)

@@ -3,7 +3,7 @@ from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -97,6 +97,105 @@ async def reserve_stock(
         )
     session.add_all(reservation_items)
     return reservation_items
+
+
+async def confirm_reservation(session: AsyncSession, *, order_id: int) -> bool:
+    reservation = await session.get(
+        Reservation, order_id, with_for_update=True, populate_existing=True
+    )
+    if reservation is None:
+        return False
+    if reservation.status == "CONFIRMED":
+        return True
+    if reservation.status != "ACTIVE" or reservation.expires_at <= datetime.now(UTC):
+        return False
+
+    stock_rows = await _load_locked_reservation_stock(session, order_id)
+    for stock, quantity in stock_rows:
+        stock.on_hand -= quantity
+        stock.reserved -= quantity
+
+    reservation.status = "CONFIRMED"
+    return True
+
+
+async def release_reservation(session: AsyncSession, *, order_id: int) -> bool:
+    reservation = await session.get(
+        Reservation, order_id, with_for_update=True, populate_existing=True
+    )
+    if reservation is None:
+        return False
+
+    if reservation.status == "RELEASED":
+        return True
+    if reservation.status != "ACTIVE":
+        return False
+
+    stock_rows = await _load_locked_reservation_stock(session, order_id)
+    for stock, quantity in stock_rows:
+        stock.reserved -= quantity
+
+    reservation.status = "RELEASED"
+    return True
+
+
+async def expire_one_reservation(session: AsyncSession) -> bool:
+    async with session.begin():
+        order_id = await session.scalar(
+            select(Reservation.order_id)
+            .where(Reservation.status == "ACTIVE", Reservation.expires_at <= func.now())
+            .order_by(Reservation.expires_at, Reservation.order_id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if order_id is None:
+            return False
+        return await release_reservation(session, order_id=order_id)
+
+
+async def restore_reservation(session: AsyncSession, *, order_id: int) -> bool:
+    """Return physically deducted stock to its original warehouses."""
+    reservation = await session.get(
+        Reservation, order_id, with_for_update=True, populate_existing=True
+    )
+    if reservation is None:
+        return False
+    if reservation.status == "RESTORED":
+        return True
+    if reservation.status != "CONFIRMED":
+        return False
+
+    stock_rows = await _load_locked_reservation_stock(session, order_id)
+    for stock, quantity in stock_rows:
+        stock.on_hand += quantity
+
+    reservation.status = "RESTORED"
+    return True
+
+
+async def _load_locked_reservation_stock(
+    session: AsyncSession, order_id: int
+) -> list[tuple[Stock, int]]:
+    statement = (
+        select(Stock, ReservationItem.quantity)
+        .join(
+            ReservationItem,
+            and_(
+                ReservationItem.product_id == Stock.product_id,
+                ReservationItem.warehouse_id == Stock.warehouse_id,
+            ),
+        )
+        .where(ReservationItem.order_id == order_id)
+        .order_by(Stock.product_id, Stock.warehouse_id)
+        .with_for_update(of=Stock)
+        .execution_options(populate_existing=True)
+    )
+    stock_rows = [
+        (stock, quantity) for stock, quantity in await session.execute(statement)
+    ]
+    if not stock_rows:
+        raise ValueError("Reservation has no stock allocations")
+    return stock_rows
 
 
 def plan_product_reservation(

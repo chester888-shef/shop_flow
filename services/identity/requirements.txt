@@ -1,0 +1,10 @@
+alembic
+asyncpg
+fastapi
+httpx>=0.28,<1
+pwdlib[argon2]>=0.2,<1
+pydantic>=2,<3
+PyJWT[crypto]>=2.10,<3
+python-multipart
+sqlalchemy[asyncio]>=2,<3
+uvicorn

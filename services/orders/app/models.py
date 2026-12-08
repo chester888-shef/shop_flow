@@ -1,7 +1,17 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, String, func
+from shopflow_common.inbox import InboxFields, OutboxFields
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -38,11 +48,32 @@ class OrderItem(Base):
 
 class OrderSaga(Base):
     __tablename__ = "order_sagas"
+    __table_args__ = (
+        Index(
+            "ix_order_sagas_authorization_deadline",
+            "authorization_deadline_at",
+            "order_id",
+            postgresql_where=text("authorization_deadline_at IS NOT NULL"),
+        ),
+        Index(
+            "ix_order_sagas_capture_deadline",
+            "capture_deadline_at",
+            "order_id",
+            postgresql_where=text("capture_deadline_at IS NOT NULL"),
+        ),
+    )
 
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), primary_key=True)
     step: Mapped[str]
     history: Mapped[list[dict]] = mapped_column(JSONB)
     expected_operation_id: Mapped[UUID | None]
+    authorization_deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    timed_out_authorization_id: Mapped[UUID | None]
+    late_authorization_void_id: Mapped[UUID | None]
+    capture_deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    capture_compensation_id: Mapped[UUID | None]
 
 
 class OrderIdempotency(Base):
@@ -54,31 +85,11 @@ class OrderIdempotency(Base):
     response: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
 
 
-class OutboxMessage(Base):
+class OutboxMessage(OutboxFields, Base):
     __tablename__ = "outbox"
-
-    message_id: Mapped[UUID] = mapped_column(primary_key=True)
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"))
-    destination: Mapped[str]
-    message_type: Mapped[str]
-    sequence: Mapped[int]
-    payload: Mapped[dict] = mapped_column(JSONB)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
-    )
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-
-class InboxMessage(Base):
+class InboxMessage(InboxFields, Base):
     __tablename__ = "inbox"
-
-    message_id: Mapped[UUID] = mapped_column(primary_key=True)
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"))
-    message_type: Mapped[str]
-    sequence: Mapped[int]
-    payload: Mapped[dict] = mapped_column(JSONB)
-    received_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
-    )
-    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
