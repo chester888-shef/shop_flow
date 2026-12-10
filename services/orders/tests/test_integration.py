@@ -13,6 +13,7 @@ from testcontainers.community.rabbitmq import RabbitMqContainer
 
 from app import consumer
 from app.models import InboxMessage, Order, OrderSaga, OutboxMessage
+from app.resolve import NotResolvable, close_after_manual_refund
 from app.schemas import OrderCreate
 from app.services import IdempotencyConflict, create_order
 from service_db import truncate
@@ -159,3 +160,44 @@ async def test_a_dead_lettered_response_does_not_hold_the_authorization_deadline
     async with sessions() as session:
         saga = await session.get_one(OrderSaga, order.order_id)
         assert saga.step == "AWAITING_STOCK_RELEASE" and saga.timed_out_authorization_id == authorization_id
+
+
+async def waiting_for_manual_review(sessions, step="CAPTURE_REFUND_REJECTED"):
+    async with sessions.begin() as session:
+        session.add(Order(id=60, user_id=1, status="PENDING", total_minor=1000))
+        await session.flush()
+        session.add(OrderSaga(order_id=60, step=step, history=[
+            {"step": "AWAITING_CAPTURE_COMPENSATION", "event": "payment.capture_rejected.v1", "reason": "capture_declined"},
+        ]))
+
+
+async def resolve(sessions, outstanding):
+    async with sessions() as session:
+        await close_after_manual_refund(session, 60, outstanding)
+
+
+async def test_order_is_cancelled_once_the_rest_of_the_money_is_refunded(sessions):
+    await waiting_for_manual_review(sessions)
+    await resolve(sessions, 0)
+    async with sessions() as session:
+        order = await session.get_one(Order, 60)
+        saga = await session.get_one(OrderSaga, 60)
+        types = (await session.scalars(select(OutboxMessage.message_type))).all()
+    assert (order.status, order.cancellation_reason, saga.step) == ("CANCELLED", "capture_declined", "CANCELLED")
+    assert saga.history[-1]["event"] == "manual.refund_confirmed"
+    assert types == ["order.cancelled.v1"]
+
+
+async def test_order_stays_while_money_is_still_outstanding(sessions):
+    await waiting_for_manual_review(sessions)
+    with pytest.raises(NotResolvable):
+        await resolve(sessions, 300)
+    async with sessions() as session:
+        assert (await session.get_one(Order, 60)).status == "PENDING"
+        assert (await session.get_one(OrderSaga, 60)).step == "CAPTURE_REFUND_REJECTED"
+
+
+async def test_only_an_order_waiting_for_review_can_be_closed(sessions):
+    await waiting_for_manual_review(sessions, step="AWAITING_STOCK_RESTORE")
+    with pytest.raises(NotResolvable):
+        await resolve(sessions, 0)

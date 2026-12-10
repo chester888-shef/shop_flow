@@ -33,6 +33,10 @@ x-orders: &orders-image
     ORDERS_DATABASE_URL: postgresql+asyncpg://shopflow_orders:orders_local@postgres/orders
     ORDERS_AMQP_URL: amqp://shopflow_orders:orders_broker_local@rabbitmq/
     AUTH_JWKS_URL: http://identity:8000/.well-known/jwks.json
+    # Only for `python -m app.resolve`: it reads the payment history from Payments.
+    IDENTITY_URL: http://identity:8000
+    PAYMENTS_URL: http://payments:8000
+    IDENTITY_ORDERS_CLIENT_SECRET: ${IDENTITY_ORDERS_CLIENT_SECRET:-shopflow-orders-local}
 
 x-catalog: &catalog-image
   image: ${COMPOSE_PROJECT_NAME:-shopflow}-catalog:local

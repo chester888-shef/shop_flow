@@ -294,12 +294,7 @@ async def compensate_capture(
         raise ValueError("Compensation must match the recorded capture")
 
     if capture is not None and capture.status == PaymentOperationStatus.SUCCEEDED:
-        refund = RefundPaymentPayload(
-            order_id=payload.order_id,
-            operation_id=payload.operation_id,
-            amount_minor=payload.amount_minor,
-        )
-        await refund_payment(session, refund, sequence=3)
+        await refund_remainder(session, payload)
         return
 
     void = VoidPaymentPayload(
@@ -308,6 +303,71 @@ async def compensate_capture(
         amount_minor=payload.amount_minor,
     )
     await void_payment(session, void, authorization, sequence=3)
+
+
+async def refund_remainder(session: AsyncSession, payload: CompensateCapturePayload) -> None:
+    capture = (
+        await session.scalars(
+            select(PaymentOperation)
+            .where(
+                PaymentOperation.order_id == payload.order_id,
+                PaymentOperation.kind == PaymentOperationKind.CAPTURE,
+                PaymentOperation.status == PaymentOperationStatus.SUCCEEDED,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).one_or_none()
+    if capture is None:
+        raise ValueError("Refund requires a successful capture")
+
+    already_published = await session.scalar(
+        select(OutboxMessage.message_id).where(
+            OutboxMessage.order_id == payload.order_id,
+            OutboxMessage.destination == "orders",
+            OutboxMessage.payload["operation_id"].astext == str(payload.operation_id),
+        )
+    )
+    if already_published is not None:
+        return
+
+    refunded = await session.scalar(
+        select(func.coalesce(func.sum(PaymentOperation.amount_minor), 0)).where(
+            PaymentOperation.order_id == payload.order_id,
+            PaymentOperation.kind == PaymentOperationKind.REFUND,
+            PaymentOperation.status == PaymentOperationStatus.SUCCEEDED,
+        )
+    )
+    remainder = capture.amount_minor - int(refunded or 0)
+    last_sequence = await session.scalar(
+        select(func.max(OutboxMessage.sequence)).where(
+            OutboxMessage.order_id == payload.order_id, OutboxMessage.destination == "orders"
+        )
+    )
+    sequence = max(last_sequence or 0, 2) + 1
+    result = PaymentRefundedPayload(
+        order_id=payload.order_id,
+        operation_id=payload.operation_id,
+        amount_minor=remainder if remainder > 0 else capture.amount_minor,
+    )
+    if remainder > 0:
+        _record_payment_result(
+            session, result, kind=PaymentOperationKind.REFUND,
+            message_type=PAYMENT_REFUNDED, sequence=sequence,
+        )
+        return
+    # Fully refunded already: report completion without moving money again.
+    session.add(
+        OutboxMessage(
+            message_id=uuid4(),
+            order_id=payload.order_id,
+            destination="orders",
+            publish_after=_callback_publication_time(None),
+            message_type=PAYMENT_REFUNDED,
+            sequence=sequence,
+            payload=result.model_dump(mode="json"),
+        )
+    )
 
 
 def _record_capture_rejection(

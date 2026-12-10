@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from shopflow_common import order_events, payment_events as pay, stock_events as stock
 
 from app.models import Order, OrderSaga
+from app.resolve import outstanding_minor
 from app.schemas import OrderCreate
 from app.worker import (
     _start_authorization_timeout,
@@ -183,3 +184,14 @@ async def test_rejected_refund_ends_in_manual_review_not_in_a_dead_end(refund_fi
         await apply(session, event, saga)
     assert saga.step == "CAPTURE_REFUND_REJECTED" and order.status == "PENDING"
     assert order_events.ORDER_CANCELLED not in session.types()
+
+
+def test_outstanding_is_captured_minus_successful_refunds():
+    operations = [
+        {"kind": "AUTHORIZE", "status": "SUCCEEDED", "amount_minor": 1000},
+        {"kind": "CAPTURE", "status": "SUCCEEDED", "amount_minor": 1000},
+        {"kind": "REFUND", "status": "SUCCEEDED", "amount_minor": 400},
+        {"kind": "REFUND", "status": "FAILED", "amount_minor": 600},
+    ]
+    assert outstanding_minor(operations) == 600
+    assert outstanding_minor(operations + [{"kind": "REFUND", "status": "SUCCEEDED", "amount_minor": 600}]) == 0

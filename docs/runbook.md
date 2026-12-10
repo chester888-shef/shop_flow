@@ -61,7 +61,15 @@ docker compose exec postgres psql -U shopflow_orders -d orders -c \
 | `AWAITING_RESERVATION`, `AWAITING_STOCK_CONFIRMATION`, `AWAITING_STOCK_RELEASE`, `AWAITING_STOCK_RESTORE` | Catalog | `docker compose restart catalog-consumer catalog-worker catalog-relay`, потім перевірити DLQ Catalog |
 | `AWAITING_AUTHORIZATION`, `AWAITING_CAPTURE`, `AWAITING_VOID`, `AWAITING_CAPTURE_COMPENSATION` | Payments | `docker compose restart payments-consumer payments-worker payments-relay`, потім перевірити DLQ Payments |
 | `STOCK_RELEASE_REJECTED`, `STOCK_RESTORE_REJECTED` | Ручний розбір | Звірити `reservation` у Catalog з історією saga. Статуси в БД вручну не міняти без цієї звірки |
-| `CAPTURE_REFUND_REJECTED` | Ручний розбір | Payments відхилив refund, бо частину суми вже повернули іншим refund. Перевір операції: `GET /payments/{order_id}` або `SELECT kind, status, amount_minor FROM paymentoperation WHERE order_id = 42` у БД `payments`. Решту поверни через `POST /payments/refund` з наступним `sequence` |
+| `CAPTURE_REFUND_REJECTED` | Ручний розбір | Payments відхилив refund, бо частину суми вже повернули іншим refund. Перевір операції: `GET /payments/{order_id}` або `SELECT kind, status, amount_minor FROM paymentoperation WHERE order_id = 42` у БД `payments`. Решту поверни через `POST /payments/refund` з наступним `sequence`, потім закрий замовлення командою нижче |
+
+Закрити замовлення з `CAPTURE_REFUND_REJECTED` після ручного refund:
+
+```sh
+docker compose exec orders python -m app.resolve 42
+```
+
+Команда питає Payments, скільки списано і скільки вже повернуто. Лише коли повернуто все, замовлення стає `CANCELLED`, а клієнт отримує лист. Якщо ні, вона виводить `Not changed` з причиною й нічого не міняє.
 
 Ці три кроки рахує метрика `shopflow_sagas_manual_review{step=...}`: будь-яке значення понад 0 є приводом для алерту.
 

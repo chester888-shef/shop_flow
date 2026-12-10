@@ -2,7 +2,9 @@ import asyncio
 from uuid import uuid4
 
 import pytest
-from shopflow_common.payment_events import CapturePaymentPayload, RefundPaymentPayload
+from shopflow_common.payment_events import (
+    CapturePaymentPayload, CompensateCapturePayload, RefundPaymentPayload,
+)
 from sqlalchemy import func, select
 
 from app.enums import PaymentOperationKind as Kind
@@ -11,7 +13,7 @@ from app.models import InboxMessage, OutboxMessage, PaymentOperation
 from app.schemas import AuthorizePaymentPayload
 from app.schemas import PaymentSubmission
 from app.services import (
-    PaymentRequestConflict, authorize_payment, capture_payment, refund_payment, submit_payment,
+    PaymentRequestConflict, authorize_payment, capture_payment, compensate_capture, refund_payment, submit_payment,
 )
 from app.worker import process_pending_authorization, process_pending_capture
 from service_db import truncate
@@ -102,3 +104,46 @@ async def test_provider_500_on_capture_is_retried_until_it_succeeds(sessions, mo
     async with sessions() as session:
         assert await process_pending_capture(session)
     assert await total(sessions, Kind.CAPTURE) == 100
+
+
+async def compensate(sessions, authorization_id, capture_id):
+    command = CompensateCapturePayload(
+        order_id=1, operation_id=uuid4(), capture_operation_id=capture_id, amount_minor=100
+    )
+    for _ in range(2):  # a redelivered command must not refund twice
+        async with sessions.begin() as session:
+            held = await session.get_one(PaymentOperation, authorization_id, with_for_update=True)
+            await compensate_capture(session, command, held)
+    return command
+
+
+async def compensation_setup(sessions, already_refunded):
+    await capture(sessions)
+    async with sessions() as session:
+        ids = {
+            k: await session.scalar(select(PaymentOperation.operation_id).where(PaymentOperation.kind == k))
+            for k in (Kind.AUTHORIZE, Kind.CAPTURE)
+        }
+    if already_refunded:
+        async with sessions.begin() as session:
+            await refund_payment(
+                session,
+                RefundPaymentPayload(order_id=1, operation_id=uuid4(), amount_minor=already_refunded),
+                sequence=3,
+            )
+    return ids
+
+
+@pytest.mark.parametrize("already_refunded, expected_new", [(0, 100), (40, 60), (100, 0)])
+async def test_compensation_refunds_only_what_is_still_owed(sessions, already_refunded, expected_new):
+    ids = await compensation_setup(sessions, already_refunded)
+    command = await compensate(sessions, ids[Kind.AUTHORIZE], ids[Kind.CAPTURE])
+
+    assert await total(sessions, Kind.REFUND) == 100
+    async with sessions() as session:
+        events = (await session.scalars(
+            select(OutboxMessage).where(OutboxMessage.payload["operation_id"].astext == str(command.operation_id))
+        )).all()
+    assert len(events) == 1
+    assert events[0].message_type == "payment.refunded.v1"
+    assert events[0].payload["amount_minor"] == (expected_new or 100)

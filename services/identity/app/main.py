@@ -16,7 +16,7 @@ from app.services import login, refresh, register
 from app.tokens import SERVICE_ACCESS_SECONDS, issue_access_token, provision_signing_key, public_keys
 
 CLIENT_SCOPES = {
-    "orders": ("IDENTITY_ORDERS_CLIENT_SECRET", frozenset({"payments:write"})),
+    "orders": ("IDENTITY_ORDERS_CLIENT_SECRET", frozenset({"payments:write", "payments:read"})),
     "gateway": ("IDENTITY_GATEWAY_CLIENT_SECRET", frozenset({"orders:read", "catalog:read", "payments:read"})),
     "notifications": ("IDENTITY_NOTIFICATIONS_CLIENT_SECRET", frozenset({"notifications:read"})),
 }

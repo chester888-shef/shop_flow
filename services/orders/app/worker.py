@@ -496,7 +496,11 @@ async def apply_capture_compensation(
         return
 
     order = await session.get_one(Order, saga.order_id)
-    if result.amount_minor != order.total_minor:
+    refunded = isinstance(result, PaymentRefundedPayload)
+    # A refund may cover only the remainder when part was already returned earlier.
+    if refunded and not 0 < result.amount_minor <= order.total_minor:
+        raise ValueError("Refunded amount must not exceed the order total")
+    if not refunded and result.amount_minor != order.total_minor:
         raise ValueError("Compensated amount must match the order total")
     entry = {
         "event": message.message_type,
